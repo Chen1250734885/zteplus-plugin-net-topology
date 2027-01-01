@@ -178,6 +178,26 @@ function txy(str) {
     return r
   })
 
+  await check('网速单位：默认 Mbps、可切 MB/s 与自动，选择写入 localStorage', async () => {
+    await page.evaluate(() => { try { localStorage.removeItem('zteplus-speed-unit') } catch (e) {} })
+    await page.reload({ waitUntil: 'networkidle0' })
+    await sleep(700)
+    const sel = await page.$('#unitSel')
+    if (!sel) throw new Error('缺 #unitSel')
+    const opts = await page.evaluate(() => [...document.getElementById('unitSel').options].map(o => o.value))
+    if (opts.join(',') !== 'mbps,mbs,auto') throw new Error('选项异常: ' + opts)
+    await page.select('#unitSel', 'mbs')
+    await sleep(400)
+    const mbsText = await page.evaluate(() => [...document.querySelectorAll('.kpi')].pop().querySelector('.v').textContent)
+    if (!/MB\/s/.test(mbsText)) throw new Error('MB/s 未生效: ' + mbsText)
+    const stored = await page.evaluate(() => localStorage.getItem('zteplus-speed-unit'))
+    if (stored !== 'mbs') throw new Error('未写入偏好: ' + stored)
+    await page.evaluate(() => { try { localStorage.removeItem('zteplus-speed-unit') } catch (e) {} })
+    await page.reload({ waitUntil: 'networkidle0' })
+    await sleep(700)
+    return { opts, mbsText: mbsText.replace(/\s+/g, ' ').trim(), stored }
+  })
+
   await check('抽屉头部向右拖拽：1:1 跟手，超过阈值后携带速度关闭', async () => {
     await page.click('.leaf[data-mac="cc:08:e0:e0:0f:ee"]')
     await sleep(700)
