@@ -8,6 +8,8 @@
 
 - **一键安装**：ZTEPlus Web 控制台 → **插件中心 → 社区插件市场** → 搜索 `net-topology` → 下载并安装
 - **手动安装**：前往本仓库 [GitHub Releases](https://github.com/Chen1250734885/zteplus-plugin-net-topology/releases/latest) 下载 `.rpkg` 安装包
+- **签名**：发布包由 Ed25519 私钥签名（`signature.sig` + 清单内 `publisher` / `files` 摘要表）；公钥 `net-topology.pub` 随 Release 发布，市场安装时自动核验为「已验证签名」
+- **发布者公钥**：`rpkg-v1-public 762175827e5286b84e7549280706aefcd0a698b14f5263c4d1a86fe9256a5ff9`（指纹 `4d59b8b1…f93e7`）
 - **运行要求**：ZTEPlus **v2.4.4+**，已安装公共组件 **`zteplus-box >= 2.5.0`**（或 `zteplus-runtime >= 1.0.0`）提供 Lua 5.1 沙箱
 
 ## 特性
@@ -69,20 +71,24 @@ cd dev && npm i puppeteer-core && node shots.mjs && node ui_test.mjs
 (cd /path/to/zteplus/src/zteplus && go build -trimpath -o rpkg ./cmd/rpkg)
 
 # 2) 打包（排除 README、docs、dev 等仓库文件）
-python dev/pack.py /path/to/rpkg
-# 产物：dist/net-topology-1.1.0-any.rpkg（41,420 B / 展开 153,227 B）
+ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh          # 输出 dist/net-topology-<version>-any.rpkg
+# 产物 v1.1.1：dist/net-topology-1.1.1-any.rpkg（42,123 B / 展开 153,967 B）
 
-# 3) 校验
-python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.0-any.rpkg
+# 2b) 签名打包（私钥只在本机，不入库；公钥用于回验）
+ZTEPLUS_ROOT=/path/to/zteplus RPKG_KEY=/path/to/net-topology.key RPKG_PUB=./net-topology.pub bash pack.sh
+
+# 3) 校验（--pub 可回验签名状态 verified）
+python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.1-any.rpkg --pub net-topology.pub
 ```
 
-发布时把 `.rpkg` 与 `SHA256SUMS.txt` 附到 GitHub 正式 Release；每次升级递增 `revision`。
+发布时把 `.rpkg`、`net-topology.pub` 与 `SHA256SUMS.txt` 附到 GitHub 正式 Release（每个 Release 只放一个 `.pub`，市场才会自动选中并显示「已验证签名」）；每次升级递增 `version` 与 `revision`，且始终用同一把私钥签名。
 
 ## 目录结构
 
 ```
 .
 ├─ manifest.json           RPKG v1 清单（id: net-topology / arch: any / service / unix_socket / host_api / requires_pkg）
+├─ net-topology.pub        发布者 Ed25519 公钥（与 Release 附件同一份，用于验签）
 ├─ bin/run.sh              探测 zteplus-box 或 zteplus-runtime 的 lua 并启动 app/main.lua
 ├─ app/main.lua            后台：缓存刷新 /v1/network + /v1/devices、上下线变化记录、summary、/api/topology
 ├─ web/index.html          页面骨架（无内联脚本，满足 script-src 'self'）
