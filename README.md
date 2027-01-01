@@ -104,3 +104,9 @@ python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.0-any.rp
 ## 许可
 
 插件代码 MIT。图标来自 [lucide](https://lucide.dev)（ISC License），已内联进 `web/icons.js` 并在文件头标注。
+
+## 持续集成（可选）
+
+`ci/ci.yml` 是 GitHub Actions 工作流模板：语法检查（`sh -n` / `node --check`）、manifest 断言、用 Lua 5.1（lupa）真跑 `app/main.lua`。
+
+首次启用需要带 `workflow` 权限的令牌推送一次，或直接在网页端新建 `.github/workflows/ci.yml` 并粘贴 `ci/ci.yml` 的内容。

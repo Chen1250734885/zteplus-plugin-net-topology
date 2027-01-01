@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Shell and JS syntax
+        run: |
+          sh -n bin/run.sh
+          bash -n pack.sh verify.sh
+          for js in web/*.js; do node --check "$js"; done
+      - name: Manifest check
+        run: |
+          python -m json.tool manifest.json > /dev/null
+          python - <<'PY'
+          import json
+          m = json.load(open('manifest.json'))
+          assert m['id'] == 'net-topology' and m['arch'] == 'any'
+          assert m['kind'] == 'service'
+          assert m['host_api'] == ['devices:read', 'network:read', 'summary:write']
+          print('manifest ok:', m['version'], 'rev', m['revision'])
+          PY
+      - name: Lua backend check (lupa)
+        run: |
+          pip install lupa
+          python dev/gen_fixture.py
+          python dev/run_lua.py
