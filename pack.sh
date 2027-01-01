@@ -10,6 +10,7 @@ REPO_ROOT="${ZTEPLUS_ROOT:-$(cd "$PLUGIN_DIR/../.." && pwd)}"
 GO_ROOT="$REPO_ROOT/src/zteplus"
 VERIFY_PY="$REPO_ROOT/tools/verify_rpkg.py"
 SIGN_KEY="${RPKG_KEY:-${RPKG_SIGN_KEY:-}}"
+PUB_KEY="${RPKG_PUB:-${RPKG_PUB_KEY:-}}"
 
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -41,10 +42,16 @@ if [[ -n "$SIGN_KEY" ]]; then
 fi
 "$RPKG" lint -dir "$STAGE" > "$scratch/lint.json"
 "$RPKG" "${PACK_ARGS[@]}" > "$scratch/pack.json"
-if [[ -f "$VERIFY_PY" ]]; then
-  python3 -I "$VERIFY_PY" --in "$OUT" > "$scratch/verify.json"
+VERIFY_ARGS=(verify -in "$OUT")
+PY_VERIFY_ARGS=(--in "$OUT")
+if [[ -n "$PUB_KEY" ]]; then
+  VERIFY_ARGS+=(-pub "$PUB_KEY")
+  PY_VERIFY_ARGS+=(--pub "$PUB_KEY")
 fi
-"$RPKG" verify -in "$OUT" > "$scratch/verify-go.json"
+if [[ -f "$VERIFY_PY" ]]; then
+  python3 -I "$VERIFY_PY" "${PY_VERIFY_ARGS[@]}" > "$scratch/verify.json"
+fi
+"$RPKG" "${VERIFY_ARGS[@]}" > "$scratch/verify-go.json"
 
 python3 -I - "$OUT" "$scratch/pack.json" <<'PY'
 import json, sys, os
