@@ -67,18 +67,42 @@
     if (n >= 10) return (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, '');
     return (Math.round(n * 100) / 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
   }
-  // 速率展示：默认以 Mbps 为基准（数值够大自动升到 Gbps；只有 < 100 Kbps 的极小流量才退回 Kbps），
-  // 不再出现「几百 bps」这类过小的原始单位——所有速率统一走这里。
-  function fmtBps(v) {
-    v = Number(v) || 0;
-    if (v <= 0) return '0 Mbps';
-    if (v >= 1e9) return trimNum(v / 1e9) + ' Gbps';
-    if (v >= 1e4) return trimNum(v / 1e6) + ' Mbps';   // ≥ 10 Kbps 一律用 Mbps（0.01 Mbps 起）
-    var k = v / 1000;                                  // < 10 Kbps 的极小流量才用 Kbps
-    return (k < 0.1 ? '0' : trimNum(k)) + ' Kbps';     // 低于 100 bps 四舍五入为 0 Kbps
+  /* ============================================================
+   * 网速显示单位（与宿主 v2.4.6 的 speed-unit 契约对齐）
+   * - mbps 默认：固定两位小数 Mbps，不随数值跳单位
+   * - mbs  ：固定两位小数 MB/s（1 MB/s = 8 Mbps，十进制）
+   * - auto ：按 SI 动态换单位，与宿主旧版 speed() 行为一致
+   * 偏好存 localStorage（键名与宿主一致 zteplus-speed-unit），宿主改动时自动跟随。
+   * ============================================================ */
+  var SPEED_UNIT_KEY = 'zteplus-speed-unit';
+  var SPEED_UNITS = [
+    { value: 'mbps', label: 'Mbps' },
+    { value: 'mbs', label: 'MB/s' },
+    { value: 'auto', label: '自动' }
+  ];
+  function normSpeedUnit(u) { return (u === 'mbps' || u === 'mbs' || u === 'auto') ? u : 'mbps'; }
+  function readSpeedUnit() {
+    try { return normSpeedUnit(localStorage.getItem(SPEED_UNIT_KEY)); } catch (e) { return 'mbps'; }
   }
+  function writeSpeedUnit(u) {
+    u = normSpeedUnit(u);
+    try { localStorage.setItem(SPEED_UNIT_KEY, u); } catch (e) {}
+  }
+  function speedFixed(v) { return v >= 1000 ? v.toFixed(1) : v.toFixed(2); }
+  function fmtSpeed(bps, unit) {
+    var safe = Number(bps);
+    if (!isFinite(safe) || safe <= 0) safe = 0;
+    unit = normSpeedUnit(unit || state.speedUnit);
+    if (unit === 'mbps') return speedFixed(safe / 1e6) + ' Mbps';
+    if (unit === 'mbs') return speedFixed(safe / 8e6) + ' MB/s';
+    var power = safe >= 1 ? Math.min(3, Math.floor(Math.log10(safe) / 3)) : 0;
+    var units = ['bps', 'Kbps', 'Mbps', 'Gbps'];
+    return (safe / Math.pow(1000, power)).toFixed(power ? 2 : 0) + ' ' + units[power];
+  }
+  // 兼容旧调用点：统一走当前单位偏好
+  function fmtBps(v) { return fmtSpeed(v, state.speedUnit); }
   function bpsParts(v) {
-    var s = fmtBps(v);
+    var s = fmtSpeed(v, state.speedUnit);
     var m = /^([\d.]+)\s*(.*)$/.exec(s);
     return m ? [m[1], m[2]] : ['0', 'Mbps'];
   }
@@ -399,6 +423,58 @@
       var trusted = source !== 'unknown';
       var speed = port ? fmtLinkMbps(port.max_speed_mbps) : '';
       var nameShort = port ? String(port.port_summary || port.name) : '';
+
+      /* 候选端口：仅在无法确认出口时给出，按启发式打分排序，供人工确认（不自动采纳）。
+       * 依据：宿主端口角色 role=wan（含与丝印冲突的盲插口）＞ 链路已连接但无局域网终端（上联侧在 LAN 设备表之外，
+       * 如光猫/上级路由）＞ 丝印未标注（老固件没有 DeviceSummary）＞ 速率较高。 */
+      var candidates = [];
+      if (!trusted && ports.length) {
+        var usedByLan = {};
+        all.forEach(function (d) {
+          if (d.is_mesh_node) return;
+          if (connType(d) !== 'wired') return;
+          var lbl = String(d.port_label || '');
+          if (lbl) usedByLan[lbl] = true;
+        });
+        // 「缺丝印」只有在部分端口有丝印、个别缺失时才算线索；全机都没有丝印（老固件）时不算
+        var silkCount = 0;
+        ports.forEach(function (p) { if (String(p.port_summary || '').trim()) silkCount++; });
+        var partialSilk = silkCount > 0 && silkCount < ports.length;
+        ports.forEach(function (p) {
+          var sum = String(p.port_summary || '');
+          var role = String(p.role || '').toLowerCase();
+          var dev = deviceOnPort(p);
+          var reasons = [];
+          var score = 0;
+          if (role === 'wan') {
+            score += 100;
+            reasons.push(conflictWithLanSilk ? '宿主标 role=wan（与丝印冲突）' : '宿主标 role=wan');
+          }
+          if (p.link_up && !dev) {
+            score += 30;
+            reasons.push('已连接但未识别到局域网终端（可能上联光猫/上级路由）');
+          }
+          if (partialSilk && !sum) {
+            score += 10;
+            reasons.push('固件未提供该口丝印（可能是 WAN）');
+          }
+          if ((Number(p.max_speed_mbps) || 0) >= 2500 && p.link_up) {
+            score += 5;
+            reasons.push('2.5 Gbps 高速口');
+          }
+          if (!reasons.length) return;   // 没有任何线索的口不列进候选，避免凑数
+          candidates.push({
+            port: p, device: dev, score: score,
+            label: (sum || p.name),
+            roleLabel: role === 'wan' ? 'WAN' : (role === 'lan' ? 'LAN' : String(p.role || '端口')),
+            speed: fmtLinkMbps(p.max_speed_mbps),
+            linkUp: !!p.link_up,
+            reasons: reasons
+          });
+        });
+        candidates.sort(function (a, b) { return b.score - a.score; });
+        candidates = candidates.slice(0, 5);
+      }
       var sub = '';
       if (hostIface) {
         sub = 'WAN · ' + hostIface + (port ? ' · ' + nameShort : '');
@@ -419,6 +495,7 @@
         iface: hostIface, port: port, device: dev, source: source, trusted: trusted,
         conflictWithLanSilk: conflictWithLanSilk, conflictPort: conflictPort,
         roleConflictPort: roleConflictPort, roleConflictName: roleConflictName,
+        candidates: candidates,
         nameShort: nameShort, speed: speed, sub: sub, hint: hint,
         label: hostIface || (nameShort ? nameShort + (speed ? ' · ' + speed : '') : '未识别')
       };
@@ -449,7 +526,8 @@
     sel: null, zoom: 1, tx: 0, ty: 0, loadedAt: 0, loading: false, lastError: null,
     narrow: false,
     drawerOpen: false, drawerP: 1, drawerO: .35, drawerKick: null, lastFocus: null,
-    gesture: 0, pendingRender: false
+    gesture: 0, pendingRender: false,
+    speedUnit: 'mbps'
   };
   // 手势进行中（拖拽画布 / 拖拽抽屉）暂停重建画布与抽屉 DOM：
   // 否则 5 秒自动刷新会把 pointerdown 命中的节点移出文档，浏览器随即派发 pointercancel 打断手势。
@@ -1543,6 +1621,34 @@
       }))));
     }
 
+    // 无法确认出口时，列出「可能的上联端口」供人工到机器前面板核对（不自动采纳，不改变拓扑）
+    if (!wan.trusted && !wan.iface && wan.candidates && wan.candidates.length) {
+      var candWrap = h('div', { class: 'cand-list' });
+      wan.candidates.forEach(function (c, i) {
+        var p = c.port;
+        var title = c.device ? ('查看挂在该端口上的 ' + devName(c.device)) : (p.link_up ? '查看有线终端' : '该端口未连接设备');
+        candWrap.appendChild(h('button', {
+          type: 'button', class: 'cand' + (i === 0 ? ' top' : ''),
+          title: title,
+          'aria-label': '候选端口 ' + c.label + '，' + (c.linkUp ? '已连接' : '未连接') + (c.speed ? '，' + c.speed : '') + '：' + (c.reasons.join('；') || '无'),
+          onClick: function () {
+            var dev = c.device;
+            if (dev) select('dev:' + dev.mac);
+            else if (p.link_up) select('wired');
+          }
+        },
+          h('span', { class: 'cn' },
+            h('b', { text: c.label }),
+            h('small', { text: (c.linkUp ? '已连接' : '未连接') + (c.speed ? ' · ' + c.speed : '') + (c.roleLabel === 'WAN' ? ' · 宿主角色 WAN' : '') })
+          ),
+          h('span', { class: 'cs' }, c.reasons.length ? c.reasons.join('；') : '无可用依据')
+        ));
+      });
+      var csec = dsec('可能的 WAN 口（供核对）', 'circle-help', candWrap);
+      csec.appendChild(h('div', { class: 'dnote', text: '宿主没有给出 WAN 逻辑接口，丝印与端口角色也不足以判定；按端口线索列出候选，请对照路由器机身网口丝印确认。候选不会自动用于拓扑。' }));
+      body.appendChild(csec);
+    }
+
     if (wan.roleConflictName) body.appendChild(h('div', { class: 'dnote', text: '宿主端口角色 role=wan 标记在 ' + wan.roleConflictName + '（丝印为 LAN 口，可能是 WAN/LAN 盲插重映射），未采纳；按丝印判定出口为 ' + (wan.port ? (wan.port.port_summary || wan.port.name) : '—') + '。' }));
     if (wan.hint) body.appendChild(h('div', { class: 'dnote', text: wan.hint }));
     var foot = (wan.iface || wan.trusted)
@@ -2054,6 +2160,31 @@
     buildLegendPop();
   }
 
+  function buildUnitSel() {
+    var sel = $('#unitSel');
+    if (!sel) return;
+    clear(sel);
+    SPEED_UNITS.forEach(function (o) {
+      sel.appendChild(h('option', { value: o.value, text: o.label }));
+    });
+    sel.value = state.speedUnit;
+    sel.setAttribute('aria-label', '网速单位（当前 ' + (SPEED_UNITS.filter(function (o) { return o.value === state.speedUnit; })[0] || {}).label + '）');
+    sel.addEventListener('change', function () {
+      state.speedUnit = normSpeedUnit(sel.value);
+      writeSpeedUnit(state.speedUnit);
+      renderAll();
+    });
+  }
+  // 宿主在另一标签页改了同一个偏好（localStorage 键与宿主一致）时跟随重绘
+  window.addEventListener('storage', function (e) {
+    if (e.key !== SPEED_UNIT_KEY && e.key !== null) return;
+    var next = readSpeedUnit();
+    if (next === state.speedUnit) return;
+    state.speedUnit = next;
+    var sel = $('#unitSel'); if (sel) sel.value = next;
+    if (state.model) renderAll();
+  });
+
   function buildLegendPop() {
     var pop = $('#legendPop');
     if (!pop) return;
@@ -2083,6 +2214,8 @@
       var saved = localStorage.getItem(PREF_KEY);
       if (saved === 'list' || saved === 'topo') state.view = saved;
     } catch (e) {}
+    state.speedUnit = readSpeedUnit();
+    buildUnitSel();
     state.narrow = isNarrow();
     var emptyEl = $('#stageEmpty');
     emptyEl.hidden = false;
