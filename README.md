@@ -72,13 +72,13 @@ cd dev && npm i puppeteer-core && node shots.mjs && node ui_test.mjs
 
 # 2) 打包（排除 README、docs、dev 等仓库文件）
 ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh          # 输出 dist/net-topology-<version>-any.rpkg
-# 产物 v1.1.2：dist/net-topology-1.1.2-any.rpkg（44,777 B / 展开 161,537 B）
+# 产物 v1.1.3：dist/net-topology-1.1.3-any.rpkg（47,315 B / 展开 170,321 B）
 
 # 2b) 签名打包（私钥只在本机，不入库；公钥用于回验）
 ZTEPLUS_ROOT=/path/to/zteplus RPKG_KEY=/path/to/net-topology.key RPKG_PUB=./net-topology.pub bash pack.sh
 
 # 3) 校验（--pub 可回验签名状态 verified）
-python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.2-any.rpkg --pub net-topology.pub
+python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.3-any.rpkg --pub net-topology.pub
 ```
 
 发布时把 `.rpkg`、`net-topology.pub` 与 `SHA256SUMS.txt` 附到 GitHub 正式 Release（每个 Release 只放一个 `.pub`，市场才会自动选中并显示「已验证签名」）；每次升级递增 `version` 与 `revision`，且始终用同一把私钥签名。
