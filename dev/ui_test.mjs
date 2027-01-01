@@ -198,6 +198,39 @@ function txy(str) {
     return { opts, mbsText: mbsText.replace(/\s+/g, ' ').trim(), stored }
   })
 
+  await check('速率排版：KPI 数值与单位留 4px、抽屉单位 5px、终端/列表速率词距拉开', async () => {
+    const r = await page.evaluate(() => {
+      const dn = document.querySelector('#kpis .kpi .v.col .dn')
+      const sm = dn.querySelector('small')
+      const rng = document.createRange()
+      const tn = dn.firstChild
+      rng.setStart(tn, 0); rng.setEnd(tn, tn.textContent.length)
+      const numRect = rng.getBoundingClientRect()
+      const kpiGap = sm ? +(sm.getBoundingClientRect().left - numRect.right).toFixed(2) : -1
+      const leafDn = document.querySelector('.leaf small .dn')
+      return {
+        kpiGap,
+        kpiDisplay: getComputedStyle(dn).display,
+        leafWs: leafDn ? getComputedStyle(leafDn).wordSpacing : '',
+        leafFs: leafDn ? parseFloat(getComputedStyle(leafDn).fontSize) : 0,
+      }
+    })
+    if (r.kpiGap < 3.5) throw new Error('KPI 数值与单位间距过小: ' + JSON.stringify(r))
+    if (r.kpiDisplay !== 'flex') throw new Error('KPI 速率行未用 flex 排布: ' + r.kpiDisplay)
+    if (!(parseFloat(r.leafWs) > 0)) throw new Error('终端速率行未拉开词距: ' + JSON.stringify(r))
+    // 抽屉速率块单位间距 5px
+    await page.click('.leaf[data-mac="a8:9c:ed:10:02:11"]')
+    await sleep(700)
+    const spd = await page.evaluate(() => {
+      const el = document.querySelector('#drawer .spd .sp b small')
+      return el ? getComputedStyle(el).marginLeft : ''
+    })
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    if (spd !== '5px') throw new Error('抽屉速率单位间距异常: ' + spd)
+    return { ...r, spdMargin: spd }
+  })
+
   await check('抽屉头部向右拖拽：1:1 跟手，超过阈值后携带速度关闭', async () => {
     await page.click('.leaf[data-mac="cc:08:e0:e0:0f:ee"]')
     await sleep(700)
