@@ -21,6 +21,7 @@
 - **流体交互**：逐帧弹簧驱动的抽屉入场、拖拽关闭、画布惯性平移与橡胶边界、缩放弹簧；适配 `prefers-reduced-motion` / `prefers-reduced-transparency` / `prefers-contrast`
 - **只读**：仅使用 host_api 的 `devices:read` / `network:read`（摘要 `summary:write`），不修改任何路由器配置
 - **亮暗主题**：自动跟随宿主 `data-theme`，≤ 720px 退化为卡片式纵向树
+- **网速单位可选**：工具栏下拉切换 Mbps（默认）/ MB/s / 自动，口径与宿主 v2.4.6 流量页一致（固定 Mbps 两位小数、MB/s 十进制 1 MB/s = 8 Mbps、自动按 SI 换单位）；偏好独立存于 `localStorage` 的 `rpkg:net-topology:speed-unit`，不和宿主流量页的设置互相覆盖
 
 ## 截图
 
@@ -72,13 +73,13 @@ cd dev && npm i puppeteer-core && node shots.mjs && node ui_test.mjs
 
 # 2) 打包（排除 README、docs、dev 等仓库文件）
 ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh          # 输出 dist/net-topology-<version>-any.rpkg
-# 产物 v1.1.3：dist/net-topology-1.1.3-any.rpkg（47,315 B / 展开 170,321 B）
+# 产物 v1.1.4：dist/net-topology-1.1.4-any.rpkg（47,388 B / 展开 170,466 B）
 
 # 2b) 签名打包（私钥只在本机，不入库；公钥用于回验）
 ZTEPLUS_ROOT=/path/to/zteplus RPKG_KEY=/path/to/net-topology.key RPKG_PUB=./net-topology.pub bash pack.sh
 
 # 3) 校验（--pub 可回验签名状态 verified）
-python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.3-any.rpkg --pub net-topology.pub
+python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.4-any.rpkg --pub net-topology.pub
 ```
 
 发布时把 `.rpkg`、`net-topology.pub` 与 `SHA256SUMS.txt` 附到 GitHub 正式 Release（每个 Release 只放一个 `.pub`，市场才会自动选中并显示「已验证签名」）；每次升级递增 `version` 与 `revision`，且始终用同一把私钥签名。
