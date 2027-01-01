@@ -163,6 +163,21 @@ function txy(str) {
     return out
   })
 
+  await check('WAN 推断：宿主 wan_iface=ppp0 时直接显示宿主接口，不标「推断」', async () => {
+    await page.evaluate(() => document.querySelector('.node.wan').click())
+    await sleep(700)
+    const r = await page.evaluate(() => ({
+      sub: document.querySelector('.node.wan small').textContent,
+      facts: [...document.querySelectorAll('#drawer .fact')].map(f => f.querySelector('.k').textContent + '=' + f.querySelector('.v').textContent),
+    }))
+    if (!/^WAN · ppp0/.test(r.sub)) throw new Error('节点副标题未用宿主接口: ' + r.sub)
+    if (!r.facts.some(x => x.includes('WAN 接口=ppp0'))) throw new Error('抽屉 WAN 接口不是 ppp0: ' + JSON.stringify(r.facts))
+    if (r.facts.some(x => x.indexOf('（推断）') >= 0)) throw new Error('有宿主接口时不应标推断: ' + JSON.stringify(r.facts))
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    return r
+  })
+
   await check('抽屉头部向右拖拽：1:1 跟手，超过阈值后携带速度关闭', async () => {
     await page.click('.leaf[data-mac="cc:08:e0:e0:0f:ee"]')
     await sleep(700)
@@ -231,7 +246,15 @@ function txy(str) {
     await sleep(950)
     const settled = await read()
     if (!(after.x < atRelease.x - 3)) throw new Error('松手后未继续滑行（无动量）: ' + JSON.stringify({ atRelease, after }))
-    if (settled.x < -420 || settled.x > 0.6) throw new Error('落位越界: ' + JSON.stringify(settled))
+    // 边界随当前缩放比例变化（上一用例连点两次 +15%，实际 zoom=1.3225），从 transform 里读真实缩放后按实现公式核对
+    const b = await page.evaluate(() => {
+      const st = document.getElementById('stage'), sc = document.getElementById('scene')
+      const m = /scale\(([\d.]+)\)/.exec(sc.style.transform)
+      const k = m ? Number(m[1]) : 1
+      const cw = sc.offsetWidth * k
+      return { k, minX: cw <= st.clientWidth ? (st.clientWidth - cw) / 2 : st.clientWidth - cw }
+    })
+    if (settled.x < b.minX - 1.5 || settled.x > 0.6) throw new Error('落位越界: ' + JSON.stringify({ settled, bounds: b }))
     return { atRelease, after, settled }
   })
 
