@@ -22,6 +22,7 @@
 - **只读**：仅使用 host_api 的 `devices:read` / `network:read`（摘要 `summary:write`），不修改任何路由器配置
 - **亮暗主题**：自动跟随宿主 `data-theme`，≤ 720px 退化为卡片式纵向树
 - **网速单位可选**：工具栏下拉切换 Mbps（默认）/ MB/s / 自动，口径与宿主 v2.4.6 流量页一致（固定 Mbps 两位小数、MB/s 十进制 1 MB/s = 8 Mbps、自动按 SI 换单位）；偏好独立存于 `localStorage` 的 `rpkg:net-topology:speed-unit`，不和宿主流量页的设置互相覆盖
+- **WAN 出口判定以宿主 `role=wan` 为准**：`/v1/network` 的 `ports[].role` 由宿主按 `dataplane.wan_port` › LAN 网桥成员关系 › 原厂 `wan_lport` 判定（见宿主 PR #64）；当 `role=wan` 落在丝印标称 LAN 的端口上时（LAN 口复用为 WAN / WAN·LAN 盲插重映射，如光猫接 LAN4 口），插件标为「LAN 口复用为 WAN」并把出厂 WAN 丝印口标为「原 WAN 口」；宿主没有 `role=wan` 时才列候选端口供核对，不按丝印猜口
 
 ## 截图
 
@@ -73,13 +74,13 @@ cd dev && npm i puppeteer-core && node shots.mjs && node ui_test.mjs
 
 # 2) 打包（排除 README、docs、dev 等仓库文件）
 ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh          # 输出 dist/net-topology-<version>-any.rpkg
-# 产物 v1.1.5：dist/net-topology-1.1.5-any.rpkg（47,532 B / 展开 170,746 B）
+# 产物 v1.2.0：dist/net-topology-1.2.0-any.rpkg（48,056 B / 展开 171,742 B）
 
 # 2b) 签名打包（私钥只在本机，不入库；公钥用于回验）
 ZTEPLUS_ROOT=/path/to/zteplus RPKG_KEY=/path/to/net-topology.key RPKG_PUB=./net-topology.pub bash pack.sh
 
 # 3) 校验（--pub 可回验签名状态 verified）
-python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.1.5-any.rpkg --pub net-topology.pub
+python /path/to/zteplus/tools/verify_rpkg.py --in dist/net-topology-1.2.0-any.rpkg --pub net-topology.pub
 ```
 
 发布时把 `.rpkg`、`net-topology.pub` 与 `SHA256SUMS.txt` 附到 GitHub 正式 Release（每个 Release 只放一个 `.pub`，市场才会自动选中并显示「已验证签名」）；每次升级递增 `version` 与 `revision`，且始终用同一把私钥签名。

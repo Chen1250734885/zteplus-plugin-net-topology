@@ -163,16 +163,16 @@ function txy(str) {
     return out
   })
 
-  await check('WAN 推断：宿主 wan_iface=ppp0 时直接显示宿主接口，不标「推断」', async () => {
+  await check('WAN 判定：宿主 role=wan 在 WAN 丝印口时直接采用，副标题含逻辑接口', async () => {
     await page.evaluate(() => document.querySelector('.node.wan').click())
     await sleep(700)
     const r = await page.evaluate(() => ({
       sub: document.querySelector('.node.wan small').textContent,
       facts: [...document.querySelectorAll('#drawer .fact')].map(f => f.querySelector('.k').textContent + '=' + f.querySelector('.v').textContent),
     }))
-    if (!/^WAN · ppp0/.test(r.sub)) throw new Error('节点副标题未用宿主接口: ' + r.sub)
+    if (!/^WAN · ppp0 · W-2\.5-WAN/.test(r.sub)) throw new Error('节点副标题不是「逻辑接口 · 物理口」: ' + r.sub)
     if (!r.facts.some(x => x.includes('WAN 接口=ppp0'))) throw new Error('抽屉 WAN 接口不是 ppp0: ' + JSON.stringify(r.facts))
-    if (r.facts.some(x => x.indexOf('（推断）') >= 0)) throw new Error('有宿主接口时不应标推断: ' + JSON.stringify(r.facts))
+    if (r.facts.some(x => x.indexOf('（推断）') >= 0)) throw new Error('有宿主 role=wan 时不应标推断: ' + JSON.stringify(r.facts))
     await page.keyboard.press('Escape')
     await sleep(650)
     return r
@@ -386,6 +386,83 @@ function txy(str) {
     }))
     if (r.sel !== 1 || r.title !== 'iPhone 17 Pro' || r.hidden || Math.abs(txy(r.tf).x) > 1.5) throw new Error(JSON.stringify(r))
     return { title: r.title, upd: r.upd }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
+/* ============================ 真机形态：LAN 口复用为 WAN（WAN·LAN 盲插重映射） ============================ */
+{
+  const page = await browser.newPage()
+  await page.setViewport({ width: 1200, height: 1000 })
+  await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'light' }])
+  await page.setRequestInterception(true)
+  let payload = null
+  page.on('request', async (req) => {
+    if (req.url().includes('/api/topology')) {
+      if (!payload) {
+        payload = await (await fetch(req.url())).json()
+        payload.network.wan_iface = ''
+        for (const x of payload.network.ports) x.role = x.name === 'eth4' ? 'wan' : 'lan'
+        payload.devices = payload.devices.filter(d => d.interface !== 'eth4' && d.interface !== 'eth0')
+        for (const d of payload.devices) {
+          if (d.interface === 'eth2') d.port_label = 'E-2-LAN2'
+          if (d.interface === 'eth3') d.port_label = 'E-3-LAN3'
+          if (d.interface === 'eth1') d.port_label = 'E-1-LAN1'
+        }
+        payload.devices.push({ mac: 'aa:bb:cc:dd:ee:01', ip: '192.168.5.124', alias: 'Z4-10NT-2.5G', online: true,
+          connection_type: 'wired', interface: 'eth0', port_label: 'W-2.5-WAN', link_mbps: 2500, rx_bps: 1200000, tx_bps: 400000, rate_source: 'port', signal_dbm: 0 })
+      }
+      req.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) })
+    } else req.continue()
+  })
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.goto(BASE, { waitUntil: 'networkidle0' })
+  await sleep(800)
+  const { list, check } = checker()
+
+  await check('LAN 口复用为 WAN：以宿主 role=wan 为准（eth4 / E-4-LAN4），丝印 WAN 口标为「原 WAN 口」', async () => {
+    const r = await page.evaluate(() => ({
+      wanSub: document.querySelector('.node.wan small').textContent,
+      hero: document.getElementById('heroSub').textContent,
+      nodes: [...document.querySelectorAll('.node.access .nt b')].map(x => x.textContent),
+      ports: [...document.querySelectorAll('.cards .info.card')[0].querySelectorAll('.irow')].map(e => e.querySelector('.nm b').textContent + ' | ' + e.querySelector('.nm small').textContent),
+    }))
+    if (!/^E-4-LAN4 复用为 WAN · 1 Gbps · 已接入$/.test(r.wanSub)) throw new Error('互联网节点未按 role=wan 取 eth4: ' + r.wanSub)
+    if (!/E-4-LAN4（LAN 口复用）/.test(r.hero)) throw new Error('顶栏 WAN 接口未标 LAN 口复用: ' + r.hero)
+    if (!r.ports.some(x => /^E-4-LAN4 · WAN \| LAN 口复用为 WAN$/.test(x))) throw new Error('端口卡 WAN 标签异常: ' + JSON.stringify(r.ports))
+    if (!r.ports.some(x => /^W-2\.5-WAN · LAN \| 原 WAN 口$/.test(x))) throw new Error('原 WAN 丝印口标签异常: ' + JSON.stringify(r.ports))
+    if (r.nodes.some(x => /LAN2/.test(x))) throw new Error('W-2.5-WAN 的 2 被当成 LAN2: ' + JSON.stringify(r.nodes))
+    await page.evaluate(() => document.querySelector('.node.wan').click())
+    await sleep(700)
+    const facts = await page.evaluate(() => [...document.querySelectorAll('#drawer .fact')].map(f => f.querySelector('.k').textContent + '=' + f.querySelector('.v').textContent))
+    if (!facts.some(x => x.includes('端口形态=LAN 口复用为 WAN'))) throw new Error('抽屉缺端口形态说明: ' + JSON.stringify(facts))
+    if (!facts.some(x => x.includes('原 WAN 丝印口=W-2.5-WAN'))) throw new Error('抽屉缺原 WAN 口说明: ' + JSON.stringify(facts))
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    return r
+  })
+
+  await check('LAN 口复用为 WAN：宿主无 role=wan 时不按丝印猜口，改列候选端口', async () => {
+    payload.network.wan_iface = ''
+    for (const x of payload.network.ports) x.role = 'lan'
+    // 通过刷新按钮强制重新拉取（mock 的 /api/topology?refresh=1 同一响应）
+    await page.click('#btnRefresh')
+    await sleep(900)
+    const r = await page.evaluate(() => ({
+      wanSub: document.querySelector('.node.wan small').textContent,
+      hero: document.getElementById('heroSub').textContent,
+      cands: [...document.querySelectorAll('#drawer .cand')].map(e => e.querySelector('.cn b').textContent + ' | ' + e.querySelector('.cs').textContent),
+    }))
+    if (!/未识别 WAN 接口/.test(r.wanSub)) throw new Error('无 role=wan 时不应按丝印猜口: ' + r.wanSub)
+    await page.evaluate(() => document.querySelector('.node.wan').click())
+    await sleep(700)
+    const c = await page.evaluate(() => [...document.querySelectorAll('#drawer .cand')].map(e => e.querySelector('.cn b').textContent + ' | ' + e.querySelector('.cs').textContent))
+    if (!c.length) throw new Error('无 role=wan 时应给出候选端口清单（真机数据里 E-4-LAN4 已连接但无终端）')
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    return { wanSub: r.wanSub, hero: r.hero, cands: c }
   })
 
   results.push(...list)

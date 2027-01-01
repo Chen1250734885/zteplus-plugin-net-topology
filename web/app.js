@@ -312,7 +312,8 @@
     if (wiredLeaves.length) {
       var nums = [];
       wiredLeaves.forEach(function (d) {
-        var m = /(\d+)/.exec(lanLabel(d) || '');
+        // 仅认「LANn」标签；W-2.5-WAN 等丝印标签不参与 LAN 编号（避免把 2.5 里的 2 当成 LAN2）
+        var m = /^LAN(\d+)$/i.exec(lanLabel(d) || '');
         if (m) { var v = parseInt(m[1], 10); if (nums.indexOf(v) < 0) nums.push(v); }
       });
       nums.sort(function (a, b) { return a - b; });
@@ -323,7 +324,7 @@
       var speeds = wiredLeaves.map(function (d) { return Number(d.link_mbps) || 0; }).filter(function (v) { return v > 0; });
       var maxSpeed = speeds.length ? Math.max.apply(null, speeds) : 0;
       rows.push({
-        id: 'wired', kind: 'wired', title: '有线 ' + (range || 'LAN'),
+        id: 'wired', kind: 'wired', title: '有线' + (range ? ' ' + range : ''),
         sub: wiredLeaves.length + ' 台' + (maxSpeed ? ' · 最高 ' + fmtLinkMbps(maxSpeed) : ''),
         glyph: 'ethernet-port', tone: 'teal', leaves: wiredLeaves, radio: null, online: true
       });
@@ -378,12 +379,16 @@
     all.forEach(function (d) { byMac[d.mac] = d; });
     leaves.forEach(function (d) { byMac[d.mac] = d; });
 
-    /* ---------- WAN 接口推断 ----------
-     * 宿主 /v1/network 的 wan_iface 只在部分机型/部署下非空（例如 PPPoE 逻辑接口 ppp0）。
-     * 为空时由本插件用「物理端口丝印 + 端口角色 + 已识别设备」做保守推断，并明确标注来源，
-     * 不做无依据猜测：推断不到就保持 unknown。
-     * 返回 { iface, port:{name,summary,link,role,speed,device}|null, source:'host'|'silk'|'role'|'unknown',
-     *        label, sub, hint }
+    /* ---------- WAN 出口判定 ----------
+     * 宿主（≥ v2.4.1，含 PR #64 的 LAN 网桥成员判定）在 /v1/network 的 ports[].role 里给出实际 WAN 口：
+     *   dataplane.wan_port（手动）> LAN 网桥成员关系（唯一桥外物理口）> 原厂 wan_lport。
+     * 但 port_summary 丝印来自 DevInfo.DeviceSummary，始终按出厂布局标注；改线/WAN·LAN 盲插重映射后，
+     * 宿主 role=wan 会落在丝印为 LAN 的端口上（即「LAN 口复用为 WAN」，例如光猫接 LAN4 口）。
+     * 因此：role=wan 为准（它包含桥成员这个硬事实），丝印只用于说明端口位置与「该口标称 LAN」；
+     * 宿主没标 role=wan 时不按丝印猜口，只列候选供人工核对（保持 unknown）。
+     * wan_iface 是逻辑接口（ppp0 等），很多部署下宿主不提供，仅用于补充说明。
+     * 返回 { iface, port, device, source:'host'|'role'|'unknown', wanOnLanPort, silkWanPort, silkWanName,
+     *        trusted, candidates, nameShort, speed, sub, hint, label }
      */
     function inferWAN() {
       var hostIface = String(net.wan_iface || '').trim();
@@ -393,6 +398,12 @@
         if (!bySilk && /(^|[-_ ])WAN([-_ ]|$)/i.test(sum)) bySilk = p;
         if (!byRole && String(p.role || '').toLowerCase() === 'wan') byRole = p;
       });
+      function silkKind(p) {
+        var s = p ? String(p.port_summary || '') : '';
+        if (/WAN/i.test(s)) return 'wan';
+        if (/LAN/i.test(s)) return 'lan';
+        return '';
+      }
       // 物理端口归属设备：优先丝印名精确匹配，其次按接口名（ethN）归到同一台有线设备
       function deviceOnPort(port) {
         if (!port) return null;
@@ -406,37 +417,30 @@
         }
         return null;
       }
-      var port = bySilk || byRole || null;
-      var dev = deviceOnPort(port);
-      var source = hostIface ? 'host' : (bySilk ? 'silk' : (byRole ? 'role' : 'unknown'));
-      // 角色冲突提示：端口丝印明显是 LAN（如 E-x-LANy）却被宿主标成 role=wan，说明是 WAN/LAN 盲插重映射，
-      // 此时宁可不选，也不把 LAN 口当成出口。
-      var conflictWithLanSilk = !!(byRole && /LAN/i.test(String(byRole.port_summary || '')) && !/WAN/i.test(String(byRole.port_summary || '')));
-      var conflictPort = '';
-      if (!hostIface && !bySilk && byRole && conflictWithLanSilk) { port = null; dev = null; source = 'unknown'; conflictPort = String(byRole.port_summary || byRole.name); }
-      // 已用丝印选中出口时，若宿主 role=wan 落在另一块 LAN 丝印端口上，记为「角色冲突」并在抽屉说明里注明
-      var roleConflictPort = '';
-      var roleConflictName = '';
-      if (port && byRole && byRole !== port && /LAN/i.test(String(byRole.port_summary || '')) && !/WAN/i.test(String(byRole.port_summary || ''))) {
-        roleConflictPort = String(byRole.name || '');
-        roleConflictName = String(byRole.port_summary || byRole.name || '');
+      var port = null, source = 'unknown';
+      var wanOnLanPort = false;    // role=wan 落在丝印为 LAN 的端口上（LAN 口复用为 WAN / WAN·LAN 盲插重映射）
+      var silkWanPort = null;      // 出厂丝印 WAN 口若已被改作 LAN，记录它供抽屉说明与端口卡标注
+      if (byRole) {
+        port = byRole;
+        source = 'host';         // 端口已由宿主确定（role=wan），不算插件猜测
+        wanOnLanPort = silkKind(byRole) === 'lan';
+        if (wanOnLanPort && bySilk && bySilk !== byRole) silkWanPort = bySilk;
+      } else if (bySilk && hostIface) {
+        // 宿主给了逻辑接口但端口列表里没有 role=wan（旧固件/缺字段）：只作位置提示
+        port = bySilk;
+        source = 'host';
       }
+      var dev = deviceOnPort(port);
       var trusted = source !== 'unknown';
       var speed = port ? fmtLinkMbps(port.max_speed_mbps) : '';
       var nameShort = port ? String(port.port_summary || port.name) : '';
+      var silkWanName = silkWanPort ? String(silkWanPort.port_summary || silkWanPort.name) : '';
 
-      /* 候选端口：仅在无法确认出口时给出，按启发式打分排序，供人工确认（不自动采纳）。
-       * 依据：宿主端口角色 role=wan（含与丝印冲突的盲插口）＞ 链路已连接但无局域网终端（上联侧在 LAN 设备表之外，
-       * 如光猫/上级路由）＞ 丝印未标注（老固件没有 DeviceSummary）＞ 速率较高。 */
+      /* 候选端口：仅在宿主未标出 WAN 口时给出，按启发式打分排序，供人工确认（不自动采纳）。
+       * 依据：已连接但无局域网终端（上联侧在 LAN 设备表之外，如光猫/上级路由）＞ 丝印为 WAN 口
+       * （但宿主未标 role=wan，可能已改作 LAN）＞ 丝印缺失（老固件无 DeviceSummary）＞ 2.5G 高速口。 */
       var candidates = [];
       if (!trusted && ports.length) {
-        var usedByLan = {};
-        all.forEach(function (d) {
-          if (d.is_mesh_node) return;
-          if (connType(d) !== 'wired') return;
-          var lbl = String(d.port_label || '');
-          if (lbl) usedByLan[lbl] = true;
-        });
         // 「缺丝印」只有在部分端口有丝印、个别缺失时才算线索；全机都没有丝印（老固件）时不算
         var silkCount = 0;
         ports.forEach(function (p) { if (String(p.port_summary || '').trim()) silkCount++; });
@@ -444,16 +448,20 @@
         ports.forEach(function (p) {
           var sum = String(p.port_summary || '');
           var role = String(p.role || '').toLowerCase();
-          var dev = deviceOnPort(p);
+          var pdev = deviceOnPort(p);
           var reasons = [];
           var score = 0;
           if (role === 'wan') {
             score += 100;
-            reasons.push(conflictWithLanSilk ? '宿主标 role=wan（与丝印冲突）' : '宿主标 role=wan');
+            reasons.push('宿主标 role=wan');
           }
-          if (p.link_up && !dev) {
+          if (p.link_up && !pdev) {
             score += 30;
             reasons.push('已连接但未识别到局域网终端（可能上联光猫/上级路由）');
+          }
+          if (p === bySilk) {
+            score += 20;
+            reasons.push('机壳丝印为 WAN 口（但宿主未标 role=wan，可能已改作 LAN）');
           }
           if (partialSilk && !sum) {
             score += 10;
@@ -465,7 +473,7 @@
           }
           if (!reasons.length) return;   // 没有任何线索的口不列进候选，避免凑数
           candidates.push({
-            port: p, device: dev, score: score,
+            port: p, device: pdev, score: score,
             label: (sum || p.name),
             roleLabel: role === 'wan' ? 'WAN' : (role === 'lan' ? 'LAN' : String(p.role || '端口')),
             speed: fmtLinkMbps(p.max_speed_mbps),
@@ -477,25 +485,32 @@
         candidates = candidates.slice(0, 5);
       }
       var sub = '';
-      if (hostIface) {
-        sub = 'WAN · ' + hostIface + (port ? ' · ' + nameShort : '');
-      } else if (port && source === 'silk') {
-        sub = nameShort + (speed ? ' · ' + speed : '') + (port.link_up ? ' · 已接入' : ' · 未接入');
+      if (port && source === 'host' && hostIface) {
+        sub = 'WAN · ' + hostIface + ' · ' + nameShort;
+      } else if (port && wanOnLanPort) {
+        sub = nameShort + ' 复用为 WAN' + (speed ? ' · ' + speed : '') + (port.link_up ? ' · 已接入' : ' · 未接入');
       } else if (port) {
-        sub = '端口 ' + nameShort + (speed ? ' · ' + speed : '') + '（按端口角色推断）';
+        sub = nameShort + (speed ? ' · ' + speed : '') + (port.link_up ? ' · 已接入' : ' · 未接入');
       } else {
         sub = '未识别 WAN 接口';
       }
       var hint = '';
-      if (source === 'host') hint = '宿主 /v1/network 直接给出的 WAN 逻辑接口。';
-      else if (source === 'silk') hint = '宿主未提供 WAN 逻辑接口；此结果由物理端口丝印含 WAN 标记推断（' + nameShort + (speed ? ' · ' + speed : '') + '）。';
-      else if (source === 'role') hint = '宿主未提供 WAN 逻辑接口；按端口角色 role=wan 推断为 ' + nameShort + '。';
-      else if (conflictWithLanSilk) hint = '宿主未提供 WAN 逻辑接口；端口角色 role=wan 标记在 ' + String(byRole.port_summary || byRole.name) + ' 上，但该口丝印为 LAN 口（WAN/LAN 盲插重映射），本插件不做无依据推断。';
-      else hint = '宿主未提供 WAN 逻辑接口，且物理端口中没有可识别的 WAN 标记。';
+      if (source === 'host' && hostIface) {
+        hint = '宿主 /v1/network 直接给出的 WAN 逻辑接口' + (port ? '；物理端口按宿主端口角色 role=wan 确定' : '') + '。';
+      } else if (port && wanOnLanPort) {
+        hint = '宿主端口角色 role=wan 落在 ' + nameShort + '：该口是 LAN 网桥之外唯一的物理上联口（宿主按 LAN 网桥成员关系判定），' +
+          '丝印标称 LAN 口，属于 LAN 口复用为 WAN（WAN/LAN 盲插重映射 / 改线接光猫）。' +
+          (silkWanName ? '出厂 WAN 丝印口 ' + silkWanName + ' 现已加入网桥作 LAN 使用。' : '');
+      } else if (port) {
+        hint = '宿主端口角色 role=wan 指向 ' + nameShort + '（' + (speed || '速率未知') + '）。';
+      } else if (ports.length) {
+        hint = '宿主未标出 role=wan 的物理端口（可能无法唯一确认 WAN 口，已回退逻辑接口计数），本插件不按丝印猜口。';
+      } else {
+        hint = '宿主未提供物理端口信息，且没有 WAN 逻辑接口。';
+      }
       return {
         iface: hostIface, port: port, device: dev, source: source, trusted: trusted,
-        conflictWithLanSilk: conflictWithLanSilk, conflictPort: conflictPort,
-        roleConflictPort: roleConflictPort, roleConflictName: roleConflictName,
+        wanOnLanPort: wanOnLanPort, silkWanPort: silkWanPort, silkWanName: silkWanName,
         candidates: candidates,
         nameShort: nameShort, speed: speed, sub: sub, hint: hint,
         label: hostIface || (nameShort ? nameShort + (speed ? ' · ' + speed : '') : '未识别')
@@ -771,7 +786,7 @@
     var sub = $('#heroSub'); clear(sub);
     function part(k, v) { if (v === null || v === undefined || v === '') return; sub.appendChild(h('span', null, k + ' ', h('b', { text: String(v) }))); }
     part('LAN', net.lan_ip || net.lan_cidr || '—');
-    part('WAN 接口', (m && m.wan && m.wan.iface) ? m.wan.iface : ((m && m.wan && m.wan.trusted && m.wan.nameShort) ? m.wan.nameShort + '（推断）' : '—'));
+    part('WAN 接口', (m && m.wan && m.wan.iface) ? m.wan.iface : ((m && m.wan && m.wan.trusted && m.wan.nameShort) ? m.wan.nameShort + (m.wan.wanOnLanPort ? '（LAN 口复用）' : '') : '—'));
     part('网桥', net.lan_bridge);
     part('厂商', net.host_vendor);
     sub.appendChild(h('span', null, '由 host_api 只读聚合'));
@@ -1595,14 +1610,18 @@
     var byRole = m.ports.filter(function (p) { return String(p.role || '').toLowerCase() === 'wan'; });
 
     var f = [];
-    f.push(['WAN 接口', wan.iface ? wan.iface : (wan.trusted && wan.nameShort ? wan.nameShort + '（推断）' : '未识别')]);
+    f.push(['WAN 接口', wan.iface ? wan.iface : (wan.trusted && wan.nameShort ? wan.nameShort + '（端口）' : '未识别')]);
     if (wp) {
       f.push(['WAN 物理端口', (wp.port_summary || wp.name) + ' · ' + fmtLinkMbps(wp.max_speed_mbps) + (wp.link_up ? ' · 已接入' : ' · 未接入')]);
-      f.push(['依据', wan.source === 'host' ? '宿主 /v1/network wan_iface + 端口丝印' : (wan.source === 'silk' ? '端口丝印含 WAN 标记' : '端口角色 role=wan')]);
+      if (wan.wanOnLanPort) {
+        f.push(['端口形态', 'LAN 口复用为 WAN（' + wan.nameShort + ' 丝印标称 LAN）']);
+        f.push(['依据', '宿主端口角色 role=wan（按 LAN 网桥成员关系判定，' + (net.lan_bridge || 'br0') + ' 之外唯一物理上联口）']);
+        if (wan.silkWanName) f.push(['原 WAN 丝印口', wan.silkWanName + ' · 现作 LAN（已加入网桥）']);
+      } else {
+        f.push(['依据', '宿主端口角色 role=wan' + (wan.iface ? ' + /v1/network wan_iface' : '')]);
+      }
     } else if (wan.source === 'host') {
       f.push(['依据', '宿主 /v1/network wan_iface']);
-    } else if (wan.conflictWithLanSilk) {
-      f.push(['冲突说明', 'role=wan 标在 LAN 丝印端口上']);
     }
     if (net.lan_bridge) f.push(['下游网桥', net.lan_bridge]);
     if (net.host_vendor) f.push(['主机厂商', net.host_vendor]);
@@ -1623,7 +1642,7 @@
     }
 
     // 无法确认出口时，列出「可能的上联端口」供人工到机器前面板核对（不自动采纳，不改变拓扑）
-    if (!wan.trusted && !wan.iface && wan.candidates && wan.candidates.length) {
+    if (!wan.trusted && wan.candidates && wan.candidates.length) {
       var candWrap = h('div', { class: 'cand-list' });
       wan.candidates.forEach(function (c, i) {
         var p = c.port;
@@ -1646,14 +1665,13 @@
         ));
       });
       var csec = dsec('可能的 WAN 口（供核对）', 'circle-help', candWrap);
-      csec.appendChild(h('div', { class: 'dnote', text: '宿主没有给出 WAN 逻辑接口，丝印与端口角色也不足以判定；按端口线索列出候选，请对照路由器机身网口丝印确认。候选不会自动用于拓扑。' }));
+      csec.appendChild(h('div', { class: 'dnote', text: '宿主没有标出 role=wan 的物理端口（可能无法唯一确认 WAN 口）；按端口线索列出候选，请对照路由器机身网口丝印确认。候选不会自动用于拓扑。' }));
       body.appendChild(csec);
     }
 
-    if (wan.roleConflictName) body.appendChild(h('div', { class: 'dnote', text: '宿主端口角色 role=wan 标记在 ' + wan.roleConflictName + '（丝印为 LAN 口，可能是 WAN/LAN 盲插重映射），未采纳；按丝印判定出口为 ' + (wan.port ? (wan.port.port_summary || wan.port.name) : '—') + '。' }));
     if (wan.hint) body.appendChild(h('div', { class: 'dnote', text: wan.hint }));
     var foot = (wan.iface || wan.trusted)
-      ? 'WAN 逻辑接口（ppp0 等）由宿主提供；端口位置由本插件按端口丝印与角色保守推断，仅供参考。'
+      ? '物理端口由宿主端口角色 role=wan 确定（宿主按 dataplane.wan_port / LAN 网桥成员关系 / 原厂 wan_lport 判定）；丝印来自原厂 DeviceSummary，仅用于说明端口位置。'
       : '';
     body.appendChild(h('div', { class: 'dnote', text: foot + '仅展示宿主 host_api 提供的只读信息；宽带账号、拨号凭据与公网 IP 不在本插件的读取范围。' }));
   }
@@ -1906,22 +1924,29 @@
       kids.push(h('div', { class: 'empty-sm', text: '宿主未提供物理端口信息（需要 ZTEPlus v2.4.4+ 的 /v1/network ports 字段）。' }));
     } else {
       var wanPort = m.wan && m.wan.port;
+      var silkWan = m.wan && m.wan.silkWanPort;
       m.ports.forEach(function (p) {
         var dev = deviceForPort(p, m);
         var tag = String(p.role || 'port').toUpperCase();
+        var tip = '';
+        var subText = p.link_up ? (dev ? devName(dev) : '已连接') : '未连接';
         if (wanPort && p === wanPort) {
-          tag = (m.wan.source === 'host') ? 'WAN · 出口' : 'WAN（推断）';
-        } else if (m.wan && m.wan.roleConflictPort && p.name === m.wan.roleConflictPort) {
-          tag = 'LAN · 冲突';
+          if (m.wan.wanOnLanPort) {
+            tip = '宿主 role=wan：按 LAN 网桥成员关系判定为物理上联口，丝印标称 LAN 口（LAN 口复用为 WAN / WAN·LAN 盲插重映射）';
+            subText = 'LAN 口复用为 WAN';
+          } else { tip = '宿主端口角色 role=wan'; }
+        } else if (silkWan && p === silkWan) {
+          tip = '出厂丝印为 WAN 口，现加入 LAN 网桥作 LAN 使用（宿主 role=lan）';
+          subText = '原 WAN 口';
         }
         kids.push(h('button', {
-          type: 'button', class: 'irow', title: (m.wan && m.wan.roleConflictPort && p.name === m.wan.roleConflictPort ? '宿主标记 role=wan，但丝印为 LAN 口，未作为出口' : '') || (dev ? ('查看 ' + devName(dev)) : (p.link_up ? '查看有线终端' : '该端口未连接设备')),
+          type: 'button', class: 'irow', title: tip || (dev ? ('查看 ' + devName(dev)) : (p.link_up ? '查看有线终端' : '该端口未连接设备')),
           onClick: function () { if (dev) select('dev:' + dev.mac); else if (p.role === 'lan') select('wired'); }
         },
           h('i', { class: 'dot' + (p.link_up ? '' : ' off') }),
           h('span', { class: 'nm' },
             h('b', { text: (p.port_summary || p.name) + ' · ' + tag }),
-            h('small', { text: p.link_up ? (dev ? devName(dev) : '已连接') : '未连接' })
+            h('small', { text: subText })
           ),
           h('span', { class: 'val' }, fmtLinkMbps(p.max_speed_mbps) || '—')
         ));
