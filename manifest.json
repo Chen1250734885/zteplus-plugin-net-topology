@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "id": "net-topology",
+  "name": "网络拓扑图",
+  "version": "1.1.0",
+  "revision": 2,
+  "min_host_version": "2.4.4",
+  "description": "家庭网络拓扑全景：主路由 / Mesh 子路由 / 有线端口 / 双频 Wi-Fi / 终端一图看清。支持缩放平移（惯性 + 橡胶边界）、节点详情抽屉（弹簧入场、可拖拽关闭）、列表视图、端口与频段面板、上下线变化记录；只读使用 host_api 的 devices:read / network:read，不改动任何路由器配置。",
+  "author": "Chen1250734885",
+  "icon": "assets/icon.svg",
+  "arch": "any",
+  "kind": "service",
+  "entry": "bin/run.sh",
+  "restart": "on_failure",
+  "memory_mb": 32,
+  "cpu_affinity": "auto",
+  "host_api": [
+    "devices:read",
+    "network:read",
+    "summary:write"
+  ],
+  "requires_pkg": {
+    "id": "zteplus-box",
+    "min_version": "2.5.0",
+    "repo": "MiohalationM/zteplus-plugin-box"
+  },
+  "web_ui": {
+    "unix_socket": true,
+    "path": "/",
+    "mount": "menu",
+    "title": "网络拓扑"
+  },
+  "healthcheck": {
+    "http_path": "/health",
+    "interval_s": 30,
+    "timeout_s": 3,
+    "retries": 3
+  },
+  "mcp": {
+    "expose_status": true
+  }
+}

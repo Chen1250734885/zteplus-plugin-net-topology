@@ -1,0 +1,1993 @@
+/* net-topology · 前端逻辑（无框架、无外链，遵守 script-src 'self' CSP） */
+(function () {
+  'use strict';
+
+  /* ============================================================
+   * 基础工具
+   * ============================================================ */
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function clear(el) { while (el && el.firstChild) el.removeChild(el.firstChild); }
+
+  function addKids(el, kids) {
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (k === null || k === undefined || k === false) continue;
+      if (Array.isArray(k)) { addKids(el, k); continue; }
+      if (typeof k === 'string' || typeof k === 'number') { el.appendChild(document.createTextNode(String(k))); continue; }
+      if (k.nodeType) el.appendChild(k);
+    }
+  }
+
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+        var v = attrs[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k.slice(0, 2) === 'on' && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+        else el.setAttribute(k, v === true ? '' : v);
+      }
+    }
+    if (arguments.length > 2) addKids(el, Array.prototype.slice.call(arguments, 2));
+    return el;
+  }
+
+  function icon(name, cls) {
+    var svg = document.createElementNS(SVGNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'ico' + (cls ? ' ' + cls : ''));
+    svg.innerHTML = (window.LUCIDE && (window.LUCIDE[name] || window.LUCIDE['circle-help'])) || '';
+    return svg;
+  }
+
+  function hydrateIcons(root) {
+    $$('[data-ico]', root || document).forEach(function (el) {
+      var svg = icon(el.getAttribute('data-ico'));
+      if (el.parentNode) el.parentNode.replaceChild(svg, el);
+    });
+  }
+
+  /* ============================================================
+   * 格式化
+   * ============================================================ */
+  function trimNum(n) {
+    if (n >= 100) return String(Math.round(n));
+    if (n >= 10) return (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, '');
+    return (Math.round(n * 100) / 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  }
+  function fmtBps(v) {
+    v = Number(v) || 0;
+    if (v <= 0) return '0';
+    if (v < 1000) return Math.round(v) + ' bps';
+    if (v < 1e6) return trimNum(v / 1000) + ' Kbps';
+    if (v < 1e9) return trimNum(v / 1e6) + ' Mbps';
+    return trimNum(v / 1e9) + ' Gbps';
+  }
+  function bpsParts(v) {
+    var s = fmtBps(v);
+    var m = /^([\d.]+)\s*(.*)$/.exec(s);
+    return m ? [m[1], m[2]] : ['0', ''];
+  }
+  function fmtLinkMbps(m) {
+    m = Number(m) || 0;
+    if (m <= 0) return '';
+    if (m >= 1000) return trimNum(m / 1000) + ' Gbps';
+    return Math.round(m) + ' Mbps';
+  }
+  function fmtDur(sec) {
+    sec = Number(sec) || 0;
+    if (sec <= 0) return '';
+    var d = Math.floor(sec / 86400), hr = Math.floor((sec % 86400) / 3600), mn = Math.floor((sec % 3600) / 60);
+    if (d > 0) return d + ' 天 ' + hr + ' 小时';
+    if (hr > 0) return hr + ' 小时 ' + mn + ' 分';
+    if (mn > 0) return mn + ' 分钟';
+    return Math.max(1, Math.round(sec)) + ' 秒';
+  }
+  function fmtSignal(v) { return (v && v < 0) ? ('\u2212' + Math.round(Math.abs(v)) + ' dBm') : ''; }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtClock(tsSec) {
+    var d = new Date((Number(tsSec) || 0) * 1000);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function parseTime(v) {
+    if (v === null || v === undefined || v === '') return 0;
+    if (typeof v === 'number') return v > 1e12 ? v : v * 1000;
+    var t = Date.parse(v);
+    return isNaN(t) ? 0 : t;
+  }
+  function fmtAgo(tsSec, nowSec) {
+    var s = Math.max(0, (Number(nowSec) || Math.floor(Date.now() / 1000)) - (Number(tsSec) || 0));
+    if (s < 5) return '刚刚';
+    if (s < 60) return s + ' 秒前';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+  function fmtSeenShort(v) {
+    var ms = parseTime(v); if (!ms) return '';
+    var ago = Math.floor((Date.now() - ms) / 1000);
+    if (ago < 60) return '刚刚';
+    if (ago < 3600) return Math.floor(ago / 60) + ' 分钟前';
+    if (ago < 86400) return Math.floor(ago / 3600) + ' 小时前';
+    return Math.floor(ago / 86400) + ' 天前';
+  }
+  function fmtSeenAbs(v) {
+    var ms = parseTime(v); if (!ms) return '—';
+    var d = new Date(ms), now = new Date();
+    var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    if (d.toDateString() === now.toDateString()) return '今天 ' + hm;
+    return (d.getMonth() + 1) + '-' + d.getDate() + ' ' + hm + '（' + fmtSeenShort(v) + '）';
+  }
+
+  /* ============================================================
+   * 数据模型
+   * ============================================================ */
+  var BAND_ORDER = ['2.4G', '5G', '6G', 'MLO'];
+  var BAND_LABEL = { '2.4G': 'Wi-Fi 2.4 GHz', '5G': 'Wi-Fi 5 GHz', '6G': 'Wi-Fi 6 GHz', 'MLO': 'Wi-Fi MLO' };
+  var BAND_SHORT = { '2.4G': '2.4 GHz', '5G': '5 GHz', '6G': '6 GHz', 'MLO': 'MLO' };
+  var ROLE_LABEL = {
+    adblock_only: '域名过滤 + 原厂直连',
+    direct_clean: '纯净直连',
+    smart: '域名过滤 + 原厂直连（旧版兼容）',
+    global: '域名过滤 + 原厂直连（旧版兼容）'
+  };
+  var HOST_ICON_KEYS = {
+    phone: 'smartphone', laptop: 'laptop', tablet: 'tablet', tv: 'tv', gamepad: 'gamepad-2',
+    nas: 'hard-drive', speaker: 'speaker', watch: 'watch', camera: 'camera', light: 'lightbulb',
+    printer: 'printer', smarthome: 'house', iot: 'cpu', router: 'router', wired: 'cable', wifi: 'wifi'
+  };
+
+  function normBand(b) {
+    if (!b) return '';
+    var s = String(b).toUpperCase().replace(/\s|GHZ|HZ/g, '');
+    if (s === '2.4G' || s === '24G' || s === '2G') return '2.4G';
+    if (s === '5G') return '5G';
+    if (s === '6G') return '6G';
+    if (s === 'MLO') return 'MLO';
+    return String(b);
+  }
+  function bandLabel(b) { return BAND_LABEL[b] || (b ? 'Wi-Fi ' + b : 'Wi-Fi'); }
+  function bandShort(b) { return BAND_SHORT[b] || (b || ''); }
+
+  // 与宿主 web/src/mesh.ts 的 deviceConnectionType 保持同序
+  function connType(d) {
+    if (!d) return '';
+    if (d.connection_type === 'wired' || d.connection_type === 'wifi') return d.connection_type;
+    if (d.rate_source === 'wifi' || (d.signal_dbm || 0) < 0 || d.wifi_mode || d.wifi_band) return 'wifi';
+    if (/^(wlan|ath|ra|rai)/.test(d.interface || '') || /^wl\d+$/.test(d.interface || '')) return 'wifi';
+    if (/^eth[1-8]$/.test(d.interface || '')) return 'wired';
+    return '';
+  }
+  function devName(d) {
+    if (!d) return '未知设备';
+    return d.alias || d.stock_alias || d.hostname || d.vendor || d.mac || '未知设备';
+  }
+  function lanLabel(d) {
+    if (!d) return '';
+    if (d.port_label) return String(d.port_label);
+    if (/^eth[1-8]$/.test(d.interface || '')) return 'LAN' + String(d.interface).slice(3);
+    return '';
+  }
+  function devRx(d) { return d.rate_source ? (Number(d.rx_bps) || 0) : (d.rx_bps_est != null ? (Number(d.rx_bps_est) || 0) : (Number(d.rx_bps) || 0)); }
+  function devTx(d) { return d.rate_source ? (Number(d.tx_bps) || 0) : (d.tx_bps_est != null ? (Number(d.tx_bps_est) || 0) : (Number(d.tx_bps) || 0)); }
+  function isOnline(d) { return !!(d && d.online === true); }
+  function isPausedNow(d) { return !!(d && d.internet_paused === true); }
+  function rateSourceLabel(src) {
+    if (src === 'wifi') return '无线驱动计数';
+    if (src === 'port') return '端口计数';
+    if (src === 'laninfo') return 'LAN 信息计数';
+    return '连接追踪估算';
+  }
+
+  function iconKeyFor(d) {
+    if (d.icon && HOST_ICON_KEYS[d.icon]) return HOST_ICON_KEYS[d.icon];
+    var hint = [d.alias, d.stock_alias, d.hostname, d.vendor].join(' ').toLowerCase();
+    if (/ipad|tablet|matepad|平板/.test(hint)) return 'tablet';
+    if (/watch|手表/.test(hint)) return 'watch';
+    if (/synology|qnap|diskstation|\bnas\b|飞牛|fnos/.test(hint)) return 'hard-drive';
+    if (/printer|打印机/.test(hint)) return 'printer';
+    if (/camera|摄像|ipc[-_]|摄像头/.test(hint)) return 'camera';
+    if (/yeelink|light|灯/.test(hint)) return 'lightbulb';
+    if (/speaker|homepod|音箱|小爱/.test(hint)) return 'speaker';
+    if (/ps[345]|xbox|playstation|nintendo|switch|steam\s*deck|游戏机/.test(hint)) return 'gamepad-2';
+    if (/tv|电视|mibox|机顶盒/.test(hint)) return 'tv';
+    if (d.smart_home) return 'house';
+    if (/phone|iphone|redmi|android|pixel|手机/.test(hint)) return 'smartphone';
+    if (/pc|book|desktop|laptop|台式|笔电|windows|macbook/.test(hint)) return 'laptop';
+    if (d.is_mesh_node) return 'router';
+    var c = connType(d);
+    if (c === 'wifi') return 'wifi';
+    if (c === 'wired') return 'cable';
+    return 'monitor-smartphone';
+  }
+
+  function buildModel(data) {
+    var net = (data && data.network) || {};
+    var all = ((data && data.devices) || []).filter(function (d) { return d && d.mac && !d.internal; });
+    var radios = Array.isArray(net.radios) ? net.radios : [];
+    var ports = Array.isArray(net.ports) ? net.ports : [];
+    var mesh = (net.mesh && typeof net.mesh === 'object') ? net.mesh : null;
+    var meshDevices = all.filter(function (d) { return d.is_mesh_node; });
+    var meshNodes = (mesh && Array.isArray(mesh.nodes)) ? mesh.nodes.slice() : [];
+    if (!meshNodes.length && meshDevices.length) {
+      meshNodes = meshDevices.map(function (d) {
+        return { id: d.mac, name: devName(d), mac: d.mac, ip: d.ip, online: isOnline(d), backhaul: connType(d), port_label: lanLabel(d), interface: d.interface, client_count: 0, _fallback: true };
+      });
+    }
+    meshNodes.forEach(function (n, i) { n._key = 'mesh:' + (n.id || n.mac || ('n' + i)); });
+    meshNodes.forEach(function (n) {
+      n._device = null;
+      for (var i = 0; i < meshDevices.length; i++) {
+        var d = meshDevices[i];
+        if ((n.mac && d.mac && String(n.mac).toLowerCase() === String(d.mac).toLowerCase()) ||
+            (n.name && (n.name === d.mesh_name || n.name === devName(d))) ||
+            (n.alias && n.alias === devName(d))) { n._device = d; break; }
+      }
+    });
+    function meshByRef(name, mac) {
+      for (var i = 0; i < meshNodes.length; i++) {
+        var n = meshNodes[i];
+        if (mac && n.mac && String(n.mac).toLowerCase() === String(mac).toLowerCase()) return n;
+        if (name && (n.name === name || n.alias === name || n.id === name)) return n;
+      }
+      return null;
+    }
+    var leaves = all.filter(function (d) { return !d.is_mesh_node; });
+    leaves.forEach(function (d) {
+      d._conn = connType(d);
+      d._parent = '';
+      if (d.mesh_parent || d.mesh_parent_mac) {
+        var p = meshByRef(d.mesh_parent, d.mesh_parent_mac);
+        if (p) d._parent = p._key;
+      }
+      if (!d._parent) {
+        if (d._conn === 'wired') d._parent = 'wired';
+        else if (d._conn === 'wifi') d._parent = 'band:' + (normBand(d.wifi_band) || 'unknown');
+        else d._parent = 'other';
+      }
+    });
+
+    /* ---------- 接入行（Mesh 节点 / 有线 / 频段 / 其它） ---------- */
+    var rows = [];
+    meshNodes.forEach(function (n) {
+      var online = n.online !== false;
+      var bh = String(n.backhaul || '').toLowerCase();
+      var parts = [];
+      if (!online) parts.push('已离线');
+      else if (bh === 'wired') {
+        parts.push('有线回程' + (n.port_label ? ' ' + n.port_label : ''));
+        if (n.link_mbps) parts.push(fmtLinkMbps(n.link_mbps));
+      } else if (bh === 'wireless') {
+        parts.push('无线回程' + (n.band ? ' ' + n.band : ''));
+        if (n.rssi_dbm) parts.push(fmtSignal(n.rssi_dbm));
+        if (n.link_mbps) parts.push(fmtLinkMbps(n.link_mbps));
+      } else parts.push('回程方式未知');
+      rows.push({
+        id: n._key, kind: 'mesh', title: n.alias || n.name || 'Mesh 子路由', sub: parts.join(' · '),
+        glyph: 'router', tone: 'violet', node: n, device: n._device, online: online, backhaul: bh || 'unknown',
+        leaves: leaves.filter(function (d) { return d._parent === n._key; }), radio: null
+      });
+    });
+
+    var wiredLeaves = leaves.filter(function (d) { return d._parent === 'wired'; });
+    if (wiredLeaves.length) {
+      var nums = [];
+      wiredLeaves.forEach(function (d) {
+        var m = /(\d+)/.exec(lanLabel(d) || '');
+        if (m) { var v = parseInt(m[1], 10); if (nums.indexOf(v) < 0) nums.push(v); }
+      });
+      nums.sort(function (a, b) { return a - b; });
+      var range = '';
+      if (nums.length === 1) range = 'LAN' + nums[0];
+      else if (nums.length === 2) range = 'LAN' + nums[0] + '、' + nums[1];
+      else if (nums.length > 2) range = 'LAN' + nums[0] + '–' + nums[nums.length - 1];
+      var speeds = wiredLeaves.map(function (d) { return Number(d.link_mbps) || 0; }).filter(function (v) { return v > 0; });
+      var maxSpeed = speeds.length ? Math.max.apply(null, speeds) : 0;
+      rows.push({
+        id: 'wired', kind: 'wired', title: '有线 ' + (range || 'LAN'),
+        sub: wiredLeaves.length + ' 台' + (maxSpeed ? ' · 最高 ' + fmtLinkMbps(maxSpeed) : ''),
+        glyph: 'ethernet-port', tone: 'teal', leaves: wiredLeaves, radio: null, online: true
+      });
+    }
+
+    var bandsSeen = [];
+    function addBand(b) { if (b && bandsSeen.indexOf(b) < 0) bandsSeen.push(b); }
+    radios.forEach(function (r) { addBand(normBand(r.band)); });
+    leaves.forEach(function (d) { if (d._conn === 'wifi') addBand(normBand(d.wifi_band) || 'unknown'); });
+    bandsSeen.sort(function (a, b) {
+      var ia = BAND_ORDER.indexOf(a), ib = BAND_ORDER.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+    bandsSeen.forEach(function (b) {
+      var rowLeaves = leaves.filter(function (d) { return d._parent === 'band:' + b; });
+      var radio = null;
+      for (var i = 0; i < radios.length; i++) if (normBand(radios[i].band) === b) { radio = radios[i]; break; }
+      if (!rowLeaves.length && !radio) return;
+      var parts2 = [];
+      if (radio) {
+        if (radio.channel) parts2.push('信道 ' + radio.channel);
+        if (radio.width_mhz) parts2.push(radio.width_mhz + ' MHz');
+      }
+      parts2.push(rowLeaves.length + ' 台');
+      rows.push({
+        id: 'band:' + b, kind: 'band', band: b, title: b === 'unknown' ? 'Wi-Fi（频段未知）' : bandLabel(b),
+        sub: parts2.join(' · '), glyph: 'wifi', tone: 'blue', leaves: rowLeaves, radio: radio, online: true
+      });
+    });
+
+    var otherLeaves = leaves.filter(function (d) { return d._parent === 'other'; });
+    if (otherLeaves.length) {
+      rows.push({ id: 'other', kind: 'other', title: '接入方式未知', sub: otherLeaves.length + ' 台', glyph: 'circle-help', tone: 'muted', leaves: otherLeaves, radio: null, online: true });
+    }
+
+    /* ---------- 统计 ---------- */
+    var onlineCount = all.filter(isOnline).length;
+    var wiredCount = all.filter(function (d) { return connType(d) === 'wired'; }).length;
+    var wifiCount = all.filter(function (d) { return connType(d) === 'wifi'; }).length;
+    var meshWired = meshDevices.filter(function (d) { return connType(d) === 'wired'; }).length;
+    var bandCount = {};
+    leaves.forEach(function (d) { if (d._conn === 'wifi') { var b = normBand(d.wifi_band) || 'unknown'; bandCount[b] = (bandCount[b] || 0) + 1; } });
+    var portUp = ports.filter(function (p) { return p.link_up; }).length;
+    var rxSum = 0, txSum = 0;
+    all.forEach(function (d) { rxSum += devRx(d); txSum += devTx(d); });
+    var meshOnline = mesh && mesh.online_count != null ? mesh.online_count : meshNodes.filter(function (n) { return n.online !== false; }).length;
+    var meshTotal = mesh && mesh.total_count != null ? mesh.total_count : meshNodes.length;
+    var meshClients = 0;
+    meshNodes.forEach(function (n) { meshClients += leaves.filter(function (d) { return d._parent === n._key; }).length; });
+
+    var byMac = {};
+    all.forEach(function (d) { byMac[d.mac] = d; });
+    leaves.forEach(function (d) { byMac[d.mac] = d; });
+
+    return {
+      net: net, ports: ports, radios: radios, mesh: mesh, meshNodes: meshNodes, devices: all, leaves: leaves, rows: rows, byMac: byMac,
+      meshByRef: meshByRef,
+      stats: {
+        total: all.length, online: onlineCount, offline: all.length - onlineCount,
+        wired: wiredCount, wifi: wifiCount, meshWired: meshWired, bandCount: bandCount,
+        portUp: portUp, portTotal: ports.length, rxSum: rxSum, txSum: txSum,
+        meshOnline: meshOnline, meshTotal: meshTotal, meshClients: meshClients
+      },
+      changes: Array.isArray(data && data.changes) ? data.changes : [],
+      warnings: Array.isArray(data && data.warnings) ? data.warnings : [],
+      generatedAt: (data && data.generated_at) || 0
+    };
+  }
+
+  /* ============================================================
+   * 状态
+   * ============================================================ */
+  var state = {
+    data: null, model: null, view: 'topo', filter: 'all', query: '',
+    sel: null, zoom: 1, tx: 0, ty: 0, loadedAt: 0, loading: false, lastError: null,
+    narrow: false,
+    drawerOpen: false, drawerP: 1, drawerO: .35, drawerKick: null, lastFocus: null,
+    gesture: 0, pendingRender: false
+  };
+  // 手势进行中（拖拽画布 / 拖拽抽屉）暂停重建画布与抽屉 DOM：
+  // 否则 5 秒自动刷新会把 pointerdown 命中的节点移出文档，浏览器随即派发 pointercancel 打断手势。
+  function beginGesture() { state.gesture++; }
+  function endGesture() {
+    if (state.gesture > 0) state.gesture--;
+    if (!state.gesture && state.pendingRender) { state.pendingRender = false; renderAll(); }
+  }
+  var PREF_KEY = 'rpkg:net-topology:view';
+
+  function isNarrow() { return window.matchMedia('(max-width: 720px)').matches; }
+  function mqNarrow() { return window.matchMedia('(max-width: 720px)'); }
+
+  /* ============================================================
+   * 流体物理引擎（Apple Design）
+   * 弹簧：response（趋近目标的响应时间，秒）+ damping（阻尼比）。
+   * 官方交互参数：抽屉 / 底部弹层 0.8 / 0.3s；通用落位 1.0 / 0.34s；动量接收 0.92 / 0.38s。
+   * 支持中途打断（从当前值与速度重新起算）、速度移交（手势释放速度直接作为初速度）。
+   * ============================================================ */
+  var reduceMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+  function reducedMotion() { return !!reduceMq.matches; }
+  var SPRING = {
+    sheet: { damping: .8, response: .3 },
+    settle: { damping: 1.0, response: .34 },
+    momentum: { damping: .92, response: .38 },
+    close: { damping: .95, response: .26 }
+  };
+  var springRafs = {};
+  function cancelSpring(key) {
+    if (springRafs[key]) { cancelAnimationFrame(springRafs[key]); springRafs[key] = 0; }
+  }
+  function springTo(key, cfg) {
+    cancelSpring(key);
+    var to = cfg.to, x = cfg.from, v = cfg.velocity || 0;
+    if (reducedMotion() || !cfg.response) { cfg.update(to, 0); if (cfg.done) cfg.done(); return; }
+    var w = 2 * Math.PI / cfg.response;
+    var z = cfg.damping == null ? .8 : cfg.damping;
+    var eps = cfg.eps != null ? cfg.eps : .35;      // 落位阈值（与值同单位，默认 0.35px）
+    var veps = cfg.veps != null ? cfg.veps : 6;
+    var last = performance.now();
+    function step(now) {
+      var dt = Math.min(.032, Math.max(.001, (now - last) / 1000));
+      last = now;
+      var a = -w * w * (x - to) - 2 * z * w * v;
+      v += a * dt; x += v * dt;
+      if (Math.abs(x - to) < eps && Math.abs(v) < veps) {
+        springRafs[key] = 0;
+        cfg.update(to, 0);
+        if (cfg.done) cfg.done();
+        return;
+      }
+      cfg.update(x, v);
+      springRafs[key] = requestAnimationFrame(step);
+    }
+    springRafs[key] = requestAnimationFrame(step);
+  }
+  // 动量投射（Apple 官方公式）：decelerationRate 0.99 更干脆
+  function projectMomentum(vpx, rate) {
+    rate = rate || .99;
+    return (vpx / 1000) * rate / (1 - rate);
+  }
+  // 橡胶边界：越界越多阻尼越强，不会硬截断
+  function rubberBand(over, dim) {
+    var c = .55;
+    return (1 - 1 / ((over * c) / Math.max(1, dim) + 1)) * dim;
+  }
+  // 手势速度采样（px/s）
+  function makeVelocity() {
+    var buf = [];
+    return {
+      reset: function () { buf.length = 0; },
+      push: function (x, y, t) { buf.push({ x: x, y: y, t: t }); if (buf.length > 6) buf.shift(); },
+      v: function () {
+        if (buf.length < 2) return { x: 0, y: 0 };
+        var a = buf[0], b = buf[buf.length - 1], dt = (b.t - a.t) / 1000;
+        if (dt < .008 || dt > .14) return { x: 0, y: 0 };
+        return { x: (b.x - a.x) / dt, y: (b.y - a.y) / dt };
+      }
+    };
+  }
+
+  /* ============================================================
+   * 筛选与匹配
+   * ============================================================ */
+  function deviceMatchesFilter(d, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'online') return isOnline(d);
+    if (filter === 'offline') return !isOnline(d);
+    if (filter === 'wired') return connType(d) === 'wired';
+    if (filter === 'wifi') return connType(d) === 'wifi';
+    return true;
+  }
+  function rowState(row, filter) {
+    var leaves = row.leaves.filter(function (d) { return deviceMatchesFilter(d, filter); });
+    var show;
+    if (filter === 'all') show = true;
+    else if (filter === 'online') show = row.kind === 'mesh' ? row.online : leaves.length > 0;
+    else if (filter === 'offline') show = leaves.length > 0;
+    else if (filter === 'wired') {
+      if (row.kind === 'wired') show = true;
+      else if (row.kind === 'mesh') show = row.backhaul === 'wired' || leaves.length > 0;
+      else show = leaves.length > 0;
+    } else {
+      if (row.kind === 'mesh') show = row.backhaul !== 'wired' || leaves.length > 0;
+      else show = leaves.length > 0;
+    }
+    return { show: show, leaves: leaves };
+  }
+  function devMatchesQuery(d, q) {
+    if (!q) return true;
+    var s = [devName(d), d.alias, d.stock_alias, d.hostname, d.vendor, d.ip, d.mac, d.mesh_name].join(' ').toLowerCase();
+    return s.indexOf(q) >= 0;
+  }
+
+  /* ============================================================
+   * 选中 / 路径链
+   * ============================================================ */
+  function parentIdOfSel(sel) {
+    if (!state.model || !sel) return '';
+    if (sel.indexOf('dev:') === 0) {
+      var d = state.model.byMac[sel.slice(4)];
+      return d ? d._parent : '';
+    }
+    return '';
+  }
+  function selChain(sel) {
+    if (!sel) return [];
+    if (sel === 'wan') return ['wan', 'root'];
+    if (sel === 'root') return ['root'];
+    if (sel.indexOf('dev:') === 0) { var p = parentIdOfSel(sel); return p ? [sel, p, 'root'] : [sel]; }
+    return [sel, 'root'];
+  }
+  function findMeshRow(id) {
+    if (!state.model) return null;
+    for (var i = 0; i < state.model.rows.length; i++) if (state.model.rows[i].id === id) return state.model.rows[i];
+    return null;
+  }
+
+  function applyHighlight() {
+    var scene = $('#scene'), svg = $('#edges');
+    if (!scene || !svg) return;
+    var chain = selChain(state.sel);
+    scene.classList.toggle('has-sel', !!state.sel);
+    $$('path', svg).forEach(function (p) {
+      var f = p.getAttribute('data-from'), t = p.getAttribute('data-to');
+      var hit = false;
+      if (state.sel) {
+        if (state.sel === 'root') hit = (f === 'root' || t === 'root');
+        else if (state.sel === 'wan') hit = (f === 'wan' || t === 'wan');
+        else hit = (chain.indexOf(f) >= 0 && chain.indexOf(t) >= 0) || f === state.sel;
+      }
+      p.classList.toggle('hl', hit);
+    });
+  }
+  function syncSelectionUI() {
+    $$('[data-sel]').forEach(function (el) { el.classList.toggle('sel', el.getAttribute('data-sel') === state.sel); });
+    $$('.lrow').forEach(function (el) { el.classList.toggle('sel', el.getAttribute('data-sel') === state.sel); });
+  }
+  function select(id) {
+    var next = id || null;
+    if (next && !state.sel) state.lastFocus = document.activeElement;
+    state.sel = next;
+    var pop = $('#legendPop'); if (pop) pop.hidden = true;
+    syncSelectionUI();
+    renderDrawer();
+    applyHighlight();
+    if (state.sel) ensureVisible();
+  }
+  // 抽屉展开后若选中节点被遮挡，用弹簧把画布平移回可视区（不再瞬移）
+  function ensureVisible() {
+    if (state.view !== 'topo' || isNarrow() || !state.sel) return;
+    var scene = $('#scene'), stage = $('#stage');
+    if (!scene || !stage || stage.hidden) return;
+    var target = null;
+    $$('[data-sel]', scene).forEach(function (x) { if (x.getAttribute('data-sel') === state.sel) target = x; });
+    if (!target) return;
+    var sr = stage.getBoundingClientRect(), er = target.getBoundingClientRect();
+    var pad = 16, moved = false;
+    var tx = state.tx, ty = state.ty;
+    var limitRight = sr.right - (376 + 8 + 8 + pad);   // 抽屉宽 376 + 两侧 8px 浮边 + 间距
+    if (er.right > limitRight) { tx -= (er.right - limitRight); moved = true; }
+    if (er.left < sr.left + pad) { tx += (sr.left + pad - er.left); moved = true; }
+    if (er.bottom > sr.bottom - pad) { ty -= (er.bottom - (sr.bottom - pad)); moved = true; }
+    if (er.top < sr.top + pad) { ty += ((sr.top + pad) - er.top); moved = true; }
+    if (!moved) return;
+    var b = panBounds(state.zoom);
+    tx = clamp(tx, b.minX, b.maxX);
+    ty = clamp(ty, b.minY, b.maxY);
+    if (reducedMotion()) { state.tx = tx; state.ty = ty; applyTransform(); drawEdges(); applyHighlight(); return; }
+    cancelSpring('panX'); cancelSpring('panY');
+    springTo('panX', { from: state.tx, to: tx, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      update: function (x) { state.tx = x; applyTransform(); } });
+    springTo('panY', { from: state.ty, to: ty, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      update: function (y) { state.ty = y; applyTransform(); },
+      done: function () { drawEdges(); applyHighlight(); } });
+  }
+
+  /* ============================================================
+   * 提示
+   * ============================================================ */
+  var toastTimer = 0;
+  function showToast(msg, tone) {
+    var el = $('#toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    el.setAttribute('data-tone', tone || 'ok');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.hidden = true; }, 1800);
+    if (window.ZTEPlusSDK && typeof window.ZTEPlusSDK.toast === 'function') {
+      try { window.ZTEPlusSDK.toast(msg, tone || 'ok'); } catch (e) {}
+    }
+  }
+  function copyText(text) {
+    if (!text) return;
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(ok ? '已复制到剪贴板' : '复制失败，请手动选择', ok ? 'ok' : 'err');
+      } catch (e) { showToast('复制失败', 'err'); }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { showToast('已复制到剪贴板', 'ok'); }, fallback);
+    } else fallback();
+  }
+
+  /* ============================================================
+   * 渲染：顶部信息 / 横幅 / KPI / 筛选
+   * ============================================================ */
+  function renderHero() {
+    var m = state.model;
+    var net = m ? m.net : {};
+    $('#heroModel').textContent = net.model || '未知机型';
+    var tier = $('#heroTier');
+    if (net.hw_tier) { tier.hidden = false; tier.textContent = '硬件档位 ' + net.hw_tier; } else { tier.hidden = true; }
+    var sub = $('#heroSub'); clear(sub);
+    function part(k, v) { if (v === null || v === undefined || v === '') return; sub.appendChild(h('span', null, k + ' ', h('b', { text: String(v) }))); }
+    part('LAN', net.lan_ip || net.lan_cidr || '—');
+    part('WAN 接口', net.wan_iface || '—');
+    part('网桥', net.lan_bridge);
+    part('厂商', net.host_vendor);
+    sub.appendChild(h('span', null, '由 host_api 只读聚合'));
+  }
+
+  function renderBanner() {
+    var box = $('#banner'); clear(box);
+    var m = state.model;
+    if (state.lastError) {
+      box.appendChild(h('div', { class: 'hint red', role: 'status' }, icon('triangle-alert'), '无法连接插件服务：' + state.lastError + ' ', h('button', { type: 'button', class: 'btn ghost', onClick: function () { load(false); } }, '重试')));
+      return;
+    }
+    if (!m) return;
+    if (m.warnings.length) {
+      box.appendChild(h('div', { class: 'hint amber', role: 'status' }, icon('circle-alert'), '部分数据不可用：' + m.warnings.join('；')));
+    }
+  }
+
+  function renderKpis() {
+    var wrap = $('#kpis'); clear(wrap);
+    var m = state.model; if (!m) return;
+    var s = m.stats;
+    var bands = [];
+    ['2.4G', '5G', '6G', 'MLO'].forEach(function (b) { if (s.bandCount[b]) bands.push(bandShort(b) + ' ' + s.bandCount[b]); });
+    var tiles = [];
+
+    tiles.push({
+      k: '终端设备', ic: 'monitor-smartphone', v: String(s.total), unit: '台',
+      d: '在线 ' + s.online + ' · 离线 ' + s.offline, click: function () { setFilter('all'); }
+    });
+    tiles.push({
+      k: '无线终端', ic: 'wifi', v: String(s.wifi), unit: '台',
+      d: bands.length ? bands.join(' · ') : '暂无无线终端', click: function () { setFilter('wifi'); }
+    });
+    tiles.push({
+      k: '有线终端', ic: 'ethernet-port', v: String(s.wired), unit: '台',
+      d: '直连 ' + Math.max(0, s.wired - s.meshWired) + ' 台' + (s.meshWired ? ' · 副路由 ' + s.meshWired + ' 台' : ''), click: function () { setFilter('wired'); }
+    });
+    if (s.meshTotal > 0) {
+      tiles.push({
+        k: 'Mesh 子路由', ic: 'router', v: s.meshOnline + '/' + s.meshTotal, unit: '在线',
+        d: '挂载终端 ' + s.meshClients + ' 台', click: function () { var r = m.rows.filter(function (x) { return x.kind === 'mesh'; })[0]; if (r) select(r.id); }
+      });
+    } else {
+      tiles.push({ k: 'Mesh 子路由', ic: 'router', v: '—', unit: '', d: '未检测到子路由', click: null });
+    }
+    if (s.portTotal > 0) {
+      var wanN = m.ports.filter(function (p) { return p.role === 'wan'; }).length;
+      tiles.push({
+        k: '物理端口', ic: 'cable', v: s.portUp + '/' + s.portTotal, unit: '在用',
+        d: wanN + ' WAN · ' + (s.portTotal - wanN) + ' LAN', click: function () { select('wired'); }
+      });
+    } else {
+      tiles.push({ k: '物理端口', ic: 'cable', v: '—', unit: '', d: '宿主未提供网口字段', click: null });
+    }
+
+    var rx = bpsParts(s.rxSum), tx = bpsParts(s.txSum);
+    var rateTile = h('div', { class: 'kpi' },
+      h('div', { class: 'k' }, icon('activity'), '终端实时速率'),
+      h('div', { class: 'v col' },
+        h('span', { class: 'dn' }, '↓ ' + rx[0], rx[1] ? h('small', { text: rx[1] }) : null),
+        h('span', { class: 'up' }, '↑ ' + tx[0], tx[1] ? h('small', { text: tx[1] }) : null)
+      ),
+      h('div', { class: 'd', text: '各终端速率合计' })
+    );
+
+    tiles.forEach(function (t) {
+      var kids = [
+        h('div', { class: 'k' }, icon(t.ic), t.k),
+        h('div', { class: 'v' }, t.v, t.unit ? h('small', { text: t.unit }) : null),
+        h('div', { class: 'd', text: t.d })
+      ];
+      wrap.appendChild(t.click ? h('button', { type: 'button', class: 'kpi', title: '点击筛选', onClick: t.click }, kids) : h('div', { class: 'kpi' }, kids));
+    });
+    wrap.appendChild(rateTile);
+  }
+
+  function renderFilters() {
+    var wrap = $('#filters'); clear(wrap);
+    var m = state.model; if (!m) return;
+    var s = m.stats;
+    var defs = [
+      ['all', '全部', s.total], ['online', '在线', s.online], ['offline', '离线', s.offline],
+      ['wired', '有线', s.wired], ['wifi', '无线', s.wifi]
+    ];
+    defs.forEach(function (d) {
+      wrap.appendChild(h('button', {
+        type: 'button', class: 'chip', 'aria-pressed': state.filter === d[0] ? 'true' : 'false', 'data-filter': d[0],
+        onClick: function () { setFilter(d[0]); }
+      }, d[1], h('span', { class: 'n', text: String(d[2]) })));
+    });
+  }
+  function setFilter(f) {
+    state.filter = f || 'all';
+    $$('#filters .chip').forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-filter') === state.filter ? 'true' : 'false'); });
+    if (state.view === 'topo') { renderScene(); } else { renderList(); }
+  }
+  function setView(v) {
+    state.view = v === 'list' ? 'list' : 'topo';
+    try { localStorage.setItem(PREF_KEY, state.view); } catch (e) {}
+    $$('#viewSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-view') === state.view ? 'true' : 'false'); });
+    var board = $('#board');
+    board.setAttribute('data-view', state.view);
+    $('#stage').hidden = state.view !== 'topo';
+    $('#listwrap').hidden = state.view !== 'list';
+    if (state.view === 'topo') { renderScene(); }
+    else { renderList(); }
+    renderFoot();
+    syncSelectionUI();
+    applyHighlight();
+  }
+
+  /* ============================================================
+   * 渲染：拓扑画布
+   * ============================================================ */
+  function accessTextFor(d, m) {
+    if (!d) return '';
+    var c = connType(d);
+    if (d.mesh_parent || d.mesh_parent_mac) {
+      var p = m ? m.meshByRef(d.mesh_parent, d.mesh_parent_mac) : null;
+      var pn = p ? (p.alias || p.name) : (d.mesh_parent || '副路由');
+      if (c === 'wired') return '有线 ' + (lanLabel(d) || 'LAN') + ' · 经 ' + pn;
+      return 'Wi-Fi ' + (bandShort(normBand(d.wifi_band)) || '') + ' · 经 ' + pn;
+    }
+    if (c === 'wired') return '有线 ' + (lanLabel(d) || 'LAN') + ' · 主路由';
+    if (c === 'wifi') return 'Wi-Fi ' + (bandShort(normBand(d.wifi_band)) || '') + ' · 主路由';
+    return '接入方式未知';
+  }
+
+  function leafMetaShort(d) {
+    if (!isOnline(d)) return '离线';
+    if (isPausedNow(d)) return '已暂停';
+    var rx = devRx(d), tx = devTx(d);
+    if (rx + tx > 0) return '↓ ' + fmtBps(rx) + ' ↑ ' + fmtBps(tx);
+    if (connType(d) === 'wifi') return fmtSignal(d.signal_dbm) || 'Wi-Fi';
+    if (connType(d) === 'wired') return (lanLabel(d) || '有线') + ' · 空闲';
+    return '空闲';
+  }
+
+  function buildLeaf(d) {
+    var online = isOnline(d), paused = isPausedNow(d);
+    var rx = devRx(d), tx = devTx(d);
+    var busy = online && !paused && (rx + tx) > 0;
+    var small = h('small');
+    if (!online) {
+      var seen = fmtSeenShort(d.last_seen);
+      small.textContent = '离线' + (seen ? ' · ' + seen : '');
+    } else if (paused) {
+      small.textContent = '已暂停上网';
+    } else if (busy) {
+      small.appendChild(h('span', { class: 'dn', text: '↓ ' + fmtBps(rx) }));
+      small.appendChild(document.createTextNode(' · '));
+      small.appendChild(h('span', { class: 'up', text: '↑ ' + fmtBps(tx) }));
+    } else if (connType(d) === 'wifi') {
+      small.textContent = fmtSignal(d.signal_dbm) || 'Wi-Fi';
+    } else if (connType(d) === 'wired') {
+      small.textContent = lanLabel(d) || '有线';
+    } else {
+      small.textContent = '空闲';
+    }
+    var cls = ['leaf'];
+    if (!online) cls.push('off'); else if (paused) cls.push('paused');
+    if (busy) cls.push('busy');
+    return h('button', {
+      type: 'button', class: cls.join(' '), 'data-sel': 'dev:' + d.mac, 'data-mac': d.mac,
+      title: devName(d) + ' · ' + accessTextFor(d, state.model),
+      onClick: function () { select('dev:' + d.mac); }
+    },
+      h('i', { class: 'dot' }),
+      h('span', { class: 'lt' }, h('b', { text: devName(d) }), small),
+      paused ? h('span', { class: 'badge amber', text: '暂停' }) : null
+    );
+  }
+
+  function buildRow(row, leaves) {
+    var el = h('div', { class: 'frow', 'data-row': row.id });
+    if (row.kind === 'mesh' && row.backhaul === 'wireless') el.setAttribute('data-wireless', '1');
+    var side;
+    if (row.kind === 'mesh') {
+      side = row.online
+        ? h('span', { class: 'side' }, h('span', { class: 'cnt', text: row.leaves.length + ' 台' }), icon('chevron-right'))
+        : h('span', { class: 'side' }, h('span', { class: 'badge amber', text: '离线' }));
+    } else {
+      side = h('span', { class: 'side' }, icon('chevron-right'));
+    }
+    var acc = h('button', {
+      type: 'button', class: 'node access k-' + row.kind + (row.online === false ? ' offline' : ''), 'data-sel': row.id,
+      title: row.title + ' · ' + row.sub, onClick: function () { select(row.id); }
+    },
+      h('span', { class: 'glyph' }, icon(row.glyph)),
+      h('span', { class: 'nt' }, h('b', { text: row.title }), h('small', { text: row.sub })),
+      side
+    );
+    el.appendChild(acc);
+    var box = h('div', { class: 'leaves' });
+    if (leaves.length) leaves.forEach(function (d) { box.appendChild(buildLeaf(d)); });
+    else box.appendChild(h('span', { class: 'row-empty', text: row.kind === 'mesh' && !row.online ? '子路由离线，暂无挂载终端' : '暂无匹配终端' }));
+    el.appendChild(box);
+    return el;
+  }
+
+  function renderScene() {
+    var m = state.model;
+    var flow = $('#flow'), emptyEl = $('#stageEmpty');
+    clear(flow); clear($('#edges'));
+    if (!m) return;
+    if (!m.devices.length) {
+      emptyEl.hidden = false;
+      emptyEl.textContent = '暂无设备数据：宿主未返回设备列表，或当前还没有设备接入。';
+      $('#stageHint').hidden = true;
+      return;
+    }
+    emptyEl.hidden = true;
+    if (!$('#stage').hidden) $('#stageHint').hidden = isNarrow();
+
+    var net = m.net;
+    flow.appendChild(h('button', {
+      type: 'button', class: 'node wan', 'data-sel': 'wan', title: '查看 WAN 出口信息', onClick: function () { select('wan'); }
+    },
+      h('span', { class: 'glyph' }, icon('globe')),
+      h('span', { class: 'nt' }, h('b', { text: '互联网' }), h('small', { text: net.wan_iface ? 'WAN · ' + net.wan_iface : 'WAN 接口未识别' }))
+    ));
+
+    var main = h('div', { class: 'flow-main' });
+    main.appendChild(h('button', {
+      type: 'button', class: 'node root', 'data-sel': 'root', title: '查看主路由信息', onClick: function () { select('root'); }
+    },
+      h('span', { class: 'glyph' }, icon('router')),
+      h('span', { class: 'nt' },
+        h('b', { text: net.model || '主路由' }),
+        h('small', { text: '主路由 · ' + (net.lan_ip || net.lan_cidr || '—') })
+      )
+    ));
+
+    var branches = h('div', { class: 'branches' });
+    var visible = 0;
+    m.rows.forEach(function (row) {
+      var st = rowState(row, state.filter);
+      if (!st.show) return;
+      visible++;
+      branches.appendChild(buildRow(row, st.leaves));
+    });
+    if (!visible) branches.appendChild(h('div', { class: 'row-empty', text: '当前筛选条件下没有匹配的接入节点' }));
+    main.appendChild(branches);
+    flow.appendChild(main);
+
+    applyQueryToScene();
+    requestAnimationFrame(function () { fitStage(); clampPan(); drawEdges(); applyHighlight(); syncSelectionUI(); });
+  }
+
+  function applyQueryToScene() {
+    var m = state.model, q = state.query;
+    var scene = $('#scene');
+    if (!scene || !m) return;
+    var anyMatch = false;
+    $$('.frow', scene).forEach(function (rowEl) {
+      var rowMatch = false;
+      $$('.leaf', rowEl).forEach(function (leafEl) {
+        var mac = leafEl.getAttribute('data-mac');
+        var d = m.byMac[mac];
+        var hit = !q || (d && devMatchesQuery(d, q));
+        leafEl.classList.toggle('dim', !!q && !hit);
+        if (hit) rowMatch = true;
+      });
+      var accEl = $('.node.access', rowEl);
+      var accHit = !q;
+      if (q && accEl) {
+        var row = findMeshRow(accEl.getAttribute('data-sel'));
+        var txt = [accEl.textContent || '', row && row.node ? [row.node.ip, row.node.mac, row.node.model].join(' ') : ''].join(' ').toLowerCase();
+        accHit = txt.indexOf(q) >= 0;
+      }
+      var show = rowMatch || accHit;
+      if (show) anyMatch = true;
+      if (accEl) accEl.classList.toggle('dim', !!q && !show);
+      rowEl.classList.toggle('q-hit', !!q && show);
+      // 叶子在查询不命中时仍保留（仅淡化），但整行都不命中时淡化行
+      if (q && !show) rowEl.classList.add('row-dim'); else rowEl.classList.remove('row-dim');
+    });
+    var root = $('.node.root', scene), wan = $('.node.wan', scene);
+    if (q) {
+      var rootHit = anyMatch || (m.net.model && String(m.net.model).toLowerCase().indexOf(q) >= 0) || String(m.net.lan_ip || '').indexOf(q) >= 0;
+      if (root) root.classList.toggle('dim', !rootHit);
+      if (wan) wan.classList.toggle('dim', !anyMatch);
+    } else {
+      if (root) root.classList.remove('dim');
+      if (wan) wan.classList.remove('dim');
+      $$('.frow', scene).forEach(function (rowEl) { rowEl.classList.remove('row-dim'); });
+    }
+  }
+
+  function fitStage() {
+    if (state.view !== 'topo' || isNarrow()) return;
+    var stage = $('#stage'), scene = $('#scene');
+    if (!stage || !scene || stage.hidden) return;
+    var need = scene.offsetHeight + 2;
+    var hpx = Math.max(520, Math.min(860, need));
+    stage.style.height = hpx + 'px';
+  }
+
+  function drawEdges() {
+    var svg = $('#edges'), scene = $('#scene');
+    if (!svg || !scene) return;
+    clear(svg);
+    if (!state.model || state.view !== 'topo' || isNarrow()) return;
+    var k = state.zoom || 1;
+    var sr = scene.getBoundingClientRect();
+    var W = scene.clientWidth, H = scene.clientHeight;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    svg.setAttribute('width', W);
+    svg.setAttribute('height', H);
+    function rel(el) {
+      var r = el.getBoundingClientRect();
+      return { x: (r.left - sr.left) / k, y: (r.top - sr.top) / k, w: r.width / k, h: r.height / k };
+    }
+    var wan = $('.node.wan', scene), root = $('.node.root', scene);
+    if (!wan || !root) return;
+    var segs = [];
+    function seg(x1, y1, x2, y2, flow, from, to, wireless) {
+      segs.push({ x1: x1, y1: y1, x2: x2, y2: y2, flow: !!flow, from: from || '', to: to || '', wireless: !!wireless });
+    }
+    function r1(n) { return Math.round(n * 10) / 10; }
+    var wr = rel(wan), rr = rel(root);
+    // 互联网 → 主路由
+    seg(wr.x + wr.w + 1, wr.y + wr.h / 2, rr.x - 2, rr.y + rr.h / 2, true, 'wan', 'root');
+    var rootOutX = rr.x + rr.w + 1, rootMidY = rr.y + rr.h / 2;
+    var bus1 = rr.x + rr.w + 24;
+    var accYs = [];
+    $$('.frow', scene).forEach(function (rowEl) {
+      var accEl = $('.node.access', rowEl);
+      if (!accEl) return;
+      var ar = rel(accEl), ay = ar.y + ar.h / 2;
+      accYs.push(ay);
+      var accId = accEl.getAttribute('data-sel');
+      var wireless = rowEl.getAttribute('data-wireless') === '1';
+      var busyRow = !!rowEl.querySelector('.leaf.busy');
+      seg(bus1, ay, ar.x - 2, ay, busyRow, 'root', accId, wireless);
+      var leafEls = $$('.leaf', rowEl);
+      if (!leafEls.length) return;
+      var bus2 = ar.x + ar.w + 15;
+      seg(ar.x + ar.w + 1, ay, bus2, ay, busyRow, accId, accId);
+      var ys = [];
+      leafEls.forEach(function (l) {
+        var lr = rel(l), ly = lr.y + lr.h / 2;
+        ys.push(ly);
+        seg(bus2, ly, lr.x - 2, ly, l.classList.contains('busy'), accId, l.getAttribute('data-sel'));
+      });
+      var ymin = Math.min.apply(null, [ay].concat(ys));
+      var ymax = Math.max.apply(null, [ay].concat(ys));
+      if (ymax - ymin > 1) seg(bus2, ymin, bus2, ymax, busyRow, accId, accId);
+    });
+    if (accYs.length) {
+      seg(rootOutX, rootMidY, bus1, rootMidY, true, 'root', 'root');
+      var ymin2 = Math.min.apply(null, [rootMidY].concat(accYs));
+      var ymax2 = Math.max.apply(null, [rootMidY].concat(accYs));
+      if (ymax2 - ymin2 > 1) seg(bus1, ymin2, bus1, ymax2, false, 'root', 'root');
+    }
+    segs.forEach(function (s) {
+      var p = document.createElementNS(SVGNS, 'path');
+      p.setAttribute('d', 'M' + r1(s.x1) + ',' + r1(s.y1) + ' L' + r1(s.x2) + ',' + r1(s.y2));
+      var cls = [];
+      if (s.wireless) cls.push('wireless');
+      if (s.flow) cls.push('flow');
+      if (cls.length) p.setAttribute('class', cls.join(' '));
+      p.setAttribute('data-from', s.from);
+      p.setAttribute('data-to', s.to);
+      svg.appendChild(p);
+    });
+  }
+
+  function renderFoot() {
+    var foot = $('#foot'); clear(foot);
+    var m = state.model;
+    if (!m) return;
+    if (state.view === 'topo' && !isNarrow()) {
+      foot.appendChild(h('span', { class: 'lg' }, h('i', { class: 'dot g' }), '在线'));
+      foot.appendChild(h('span', { class: 'lg' }, h('i', { class: 'dot a' }), '已暂停'));
+      foot.appendChild(h('span', { class: 'lg' }, h('i', { class: 'dot m' }), '离线（虚线框）'));
+      foot.appendChild(h('span', { class: 'lg' }, h('i', { class: 'ln' }), '实线 = 有线'));
+      foot.appendChild(h('span', { class: 'lg' }, h('i', { class: 'ln dash' }), '虚线 = 无线回程'));
+      foot.appendChild(h('span', { class: 'lg' }, h('i', { class: 'ln flow' }), '流动虚线 = 当前有流量'));
+      foot.appendChild(h('span', { class: 'sp' }));
+      foot.appendChild(h('span', { text: '只读视图 · 数据来自 host_api' }));
+    } else {
+      foot.appendChild(h('span', { text: '共 ' + m.stats.total + ' 台设备 · 在线 ' + m.stats.online + ' · 离线 ' + m.stats.offline }));
+      foot.appendChild(h('span', { class: 'sp' }));
+      foot.appendChild(h('span', { text: state.view === 'topo' ? '点击卡片查看详情' : '点击设备行查看详情' }));
+    }
+  }
+
+  /* ============================================================
+   * 变焦 / 平移（逐帧弹簧 + 动量投射 + 橡胶边界）
+   * ============================================================ */
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+  function panBounds(k) {
+    var stage = $('#stage'), scene = $('#scene');
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+    // 抽屉展开时右侧被浮层占用：把可视宽度收窄，画布仍可向左平移把最右侧节点带到浮层左边
+    var inset = (state.drawerOpen && !isNarrow()) ? 392 : 0;
+    var vw = Math.max(240, sw - inset);
+    var cw = scene.offsetWidth * k, ch = scene.offsetHeight * k;
+    var minX, maxX, minY, maxY;
+    if (cw <= vw) { minX = maxX = (vw - cw) / 2; } else { minX = vw - cw; maxX = 0; }
+    if (ch <= sh + 1) { minY = maxY = 0; } else { minY = sh - ch; maxY = 0; }
+    return { minX: minX, maxX: maxX, minY: minY, maxY: maxY };
+  }
+  // 抽屉收起后，若视图还停在“为浮层让位”的偏移上，弹簧回正
+  function settlePanToBounds() {
+    if (state.view !== 'topo' || isNarrow()) return;
+    var b = panBounds(state.zoom);
+    var tx = clamp(state.tx, b.minX, b.maxX), ty = clamp(state.ty, b.minY, b.maxY);
+    if (Math.abs(tx - state.tx) < .5 && Math.abs(ty - state.ty) < .5) return;
+    if (reducedMotion()) { state.tx = tx; state.ty = ty; applyTransform(); drawEdges(); applyHighlight(); return; }
+    springTo('panX', { from: state.tx, to: tx, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      update: function (x) { state.tx = x; applyTransform(); } });
+    springTo('panY', { from: state.ty, to: ty, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      update: function (y) { state.ty = y; applyTransform(); },
+      done: function () { drawEdges(); applyHighlight(); } });
+  }
+  function softClamp(v, min, max, dim) {
+    if (v < min) return min - rubberBand(min - v, dim);
+    if (v > max) return max + rubberBand(v - max, dim);
+    return v;
+  }
+  function applyTransform() {
+    var scene = $('#scene');
+    if (!scene) return;
+    if (isNarrow()) { scene.style.transform = ''; }
+    else scene.style.transform = 'translate3d(' + state.tx.toFixed(2) + 'px,' + state.ty.toFixed(2) + 'px,0) scale(' + state.zoom.toFixed(4) + ')';
+    var pct = $('#zoomPct'); if (pct) pct.textContent = Math.round(state.zoom * 100) + '%';
+  }
+  function clampPan() {
+    var b = panBounds(state.zoom);
+    state.tx = clamp(state.tx, b.minX, b.maxX);
+    state.ty = clamp(state.ty, b.minY, b.maxY);
+    applyTransform();
+  }
+  // 滚轮：直接操纵、即时响应（可随时被下一帧输入接管）
+  function zoomAt(mx, my, factor) {
+    cancelSpring('zoom'); cancelSpring('panX'); cancelSpring('panY');
+    var k0 = state.zoom;
+    var k1 = clamp(k0 * factor, .6, 2.2);
+    if (k1 === k0) return;
+    state.tx = mx - (mx - state.tx) * (k1 / k0);
+    state.ty = my - (my - state.ty) * (k1 / k0);
+    state.zoom = k1;
+    clampPan();
+    drawEdges();
+    applyHighlight();
+  }
+  // 按钮缩放：以视口中心为锚点的弹簧动画（中途可被滚轮 / 拖拽打断）
+  function animateZoom(factor) {
+    var stage = $('#stage');
+    var mx = stage.clientWidth / 2, my = stage.clientHeight / 2;
+    var k0 = state.zoom, k1 = clamp(k0 * factor, .6, 2.2);
+    if (k1 === k0) return;
+    if (reducedMotion()) { zoomAt(mx, my, k1 / k0); return; }
+    cancelSpring('zoom');
+    var ax = (mx - state.tx) / k0, ay = (my - state.ty) / k0;
+    springTo('zoom', { from: k0, to: k1, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      eps: .0003, veps: .006,
+      update: function (k) {
+        state.zoom = k;
+        state.tx = mx - ax * k; state.ty = my - ay * k;
+        var b = panBounds(k);
+        state.tx = clamp(state.tx, b.minX, b.maxX);
+        state.ty = clamp(state.ty, b.minY, b.maxY);
+        applyTransform();
+      },
+      done: function () { drawEdges(); applyHighlight(); }
+    });
+  }
+  function resetView() {
+    cancelSpring('zoom'); cancelSpring('panX'); cancelSpring('panY');
+    if (reducedMotion()) { state.zoom = 1; state.tx = 0; state.ty = 0; applyTransform(); drawEdges(); applyHighlight(); return; }
+    springTo('zoom', { from: state.zoom, to: 1, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      eps: .0003, veps: .006,
+      update: function (k) { state.zoom = k; applyTransform(); },
+      done: function () { state.zoom = 1; applyTransform(); drawEdges(); applyHighlight(); }
+    });
+    springTo('panX', { from: state.tx, to: 0, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      update: function (x) { state.tx = x; applyTransform(); } });
+    springTo('panY', { from: state.ty, to: 0, damping: SPRING.settle.damping, response: SPRING.settle.response,
+      update: function (y) { state.ty = y; applyTransform(); } });
+  }
+
+  function bindStage() {
+    var stage = $('#stage');
+    var drag = null, vel = makeVelocity(), lastMoveAt = 0;
+    stage.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || isNarrow() || state.view !== 'topo') return;
+      if (e.target.closest && e.target.closest('button')) return;
+      e.preventDefault();   // 阻止拖动画布时触发文本选择 / 原生拖拽（否则浏览器会发 pointercancel 打断手势）
+      // 中途打断：从屏幕上的实时位置接管，而不是等上一次惯性结束
+      cancelSpring('panX'); cancelSpring('panY'); cancelSpring('zoom');
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, tx: state.tx, ty: state.ty, moved: false };
+      beginGesture();
+      vel.reset(); vel.push(e.clientX, e.clientY, performance.now());
+      try { stage.setPointerCapture(e.pointerId); } catch (err) {}
+      stage.classList.add('panning');
+    });
+    stage.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+      var b = panBounds(state.zoom);
+      state.tx = softClamp(drag.tx + dx, b.minX, b.maxX, stage.clientWidth);
+      state.ty = softClamp(drag.ty + dy, b.minY, b.maxY, stage.clientHeight);
+      applyTransform();
+      vel.push(e.clientX, e.clientY, performance.now());
+    });
+    function endDrag(e) {
+      if (!drag || (e && e.pointerId !== drag.id)) return;
+      var d = drag, moved = d.moved;
+      drag = null;
+      stage.classList.remove('panning');
+      try { stage.releasePointerCapture(e.pointerId); } catch (err) {}
+      endGesture();
+      if (!moved) return;
+      lastMoveAt = performance.now();
+      var v = vel.v();
+      var b = panBounds(state.zoom);
+      var over = state.tx < b.minX - .5 || state.tx > b.maxX + .5 || state.ty < b.minY - .5 || state.ty > b.maxY + .5;
+      if (reducedMotion()) { clampPan(); drawEdges(); applyHighlight(); return; }
+      var txTo, tyTo, damp, resp, vx, vy;
+      if (over) {
+        // 越界：先松手回弹（橡胶 → 弹簧落位，不反弹）
+        txTo = clamp(state.tx, b.minX, b.maxX); tyTo = clamp(state.ty, b.minY, b.maxY);
+        damp = 1.0; resp = .32; vx = 0; vy = 0;
+      } else {
+        // 动量投射：按释放速度投影终点，再夹在可视范围内
+        txTo = clamp(state.tx + projectMomentum(v.x, .99), b.minX, b.maxX);
+        tyTo = clamp(state.ty + projectMomentum(v.y, .99), b.minY, b.maxY);
+        damp = SPRING.momentum.damping; resp = SPRING.momentum.response; vx = v.x; vy = v.y;
+      }
+      springTo('panX', { from: state.tx, to: txTo, velocity: vx, damping: damp, response: resp,
+        update: function (x) { state.tx = x; applyTransform(); } });
+      springTo('panY', { from: state.ty, to: tyTo, velocity: vy, damping: damp, response: resp,
+        update: function (y) { state.ty = y; applyTransform(); },
+        done: function () { drawEdges(); applyHighlight(); } });
+    }
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    stage.addEventListener('wheel', function (e) {
+      if (isNarrow() || state.view !== 'topo') return;
+      e.preventDefault();
+      var rect = stage.getBoundingClientRect();
+      zoomAt(e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.12 : 1 / 1.12);
+    }, { passive: false });
+    stage.addEventListener('click', function (e) {
+      if (performance.now() - lastMoveAt < 260) return;   // 拖拽结束后的那次 click 不当作“点空白”
+      if (e.target.closest && e.target.closest('button')) return;
+      if (state.sel) select(null);
+      var pop = $('#legendPop'); if (pop) pop.hidden = true;
+    });
+  }
+
+  /* ============================================================
+   * 渲染：列表视图
+   * ============================================================ */
+  function meshAccessText(d, m) {
+    if (!d.is_mesh_node) return '';
+    for (var i = 0; i < m.meshNodes.length; i++) {
+      var n = m.meshNodes[i];
+      if (n._device !== d) continue;
+      var bh = String(n.backhaul || '').toLowerCase();
+      if (bh === 'wired') return '副路由 · 有线回程' + (n.port_label ? ' ' + n.port_label : '');
+      if (bh === 'wireless') return '副路由 · 无线回程' + (n.band ? ' ' + n.band : '');
+      return '副路由 · 回程未知';
+    }
+    return '副路由';
+  }
+  function selIdForDevice(d, m) {
+    if (d.is_mesh_node) {
+      for (var i = 0; i < m.meshNodes.length; i++) if (m.meshNodes[i]._device === d) return m.meshNodes[i]._key;
+    }
+    return 'dev:' + d.mac;
+  }
+  function renderList() {
+    var wrap = $('#listwrap'); clear(wrap);
+    var m = state.model; if (!m) return;
+    var q = state.query;
+    var list = m.devices.filter(function (d) { return deviceMatchesFilter(d, state.filter) && devMatchesQuery(d, q); });
+    list.sort(function (a, b) {
+      var ao = isOnline(a) ? 0 : 1, bo = isOnline(b) ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      var ar = devRx(a) + devTx(a), br = devRx(b) + devTx(b);
+      if (br !== ar) return br - ar;
+      return devName(a).localeCompare(devName(b), 'zh-CN');
+    });
+    if (!list.length) {
+      wrap.appendChild(h('div', { class: 'empty', text: q ? '没有匹配「' + q + '」的设备' : '当前筛选条件下没有设备' }));
+      return;
+    }
+    var rows = [];
+    list.forEach(function (d) {
+      var online = isOnline(d), paused = isPausedNow(d);
+      var rx = devRx(d), tx = devTx(d);
+      var sid = selIdForDevice(d, m);
+      var stateCls = 'lstate' + (!online ? ' off' : (paused ? ' paused' : ''));
+      var stateText = !online ? '离线' : (paused ? '已暂停' : '在线');
+      rows.push(h('tr', {
+        class: 'lrow', 'data-sel': sid, title: '点击查看详情', onClick: function () { select(sid); }
+      },
+        h('td', null, h('div', { class: 'ldev' },
+          h('span', { class: 'glyph' }, icon(iconKeyFor(d))),
+          h('span', { style: { minWidth: '0' } }, h('b', { text: devName(d) }), h('small', { text: [d.ip, String(d.mac || '').toUpperCase()].filter(Boolean).join(' · ') }))
+        )),
+        h('td', null, h('span', { class: stateCls }, h('i', { class: 'dot' }), stateText)),
+        h('td', null, h('span', { class: 'lnum', text: meshAccessText(d, m) || accessTextFor(d, m) })),
+        h('td', null, (rx + tx > 0)
+          ? h('div', { class: 'lrate' }, h('span', { class: 'dn', text: '↓ ' + fmtBps(rx) }), h('span', { class: 'up', text: '↑ ' + fmtBps(tx) }))
+          : h('span', { class: 'lnum', style: { color: 'var(--muted)' }, text: '空闲' })),
+        h('td', null, h('span', { class: 'lnum', text: connType(d) === 'wifi' ? (fmtSignal(d.signal_dbm) || '—') : '—' })),
+        h('td', null, h('span', { class: 'lnum', text: d.conn_count != null ? String(d.conn_count) : '—' }))
+      ));
+    });
+    wrap.appendChild(h('table', { class: 'ltable' },
+      h('thead', null, h('tr', null,
+        h('th', { text: '设备' }), h('th', { text: '状态' }), h('th', { text: '接入方式' }), h('th', { text: '实时速率' }), h('th', { text: '信号' }), h('th', { text: '连接数' })
+      )),
+      h('tbody', null, rows)
+    ));
+  }
+
+  /* ============================================================
+   * 渲染：详情抽屉
+   * ============================================================ */
+  function facts(rows) {
+    var wrap = h('div');
+    rows.forEach(function (r) {
+      if (!r) return;
+      var val = (typeof r[1] === 'string' || typeof r[1] === 'number') ? h('span', { class: 'v' + (r[2] ? ' ' + r[2] : ''), text: String(r[1]) }) : h('span', { class: 'v' + (r[2] ? ' ' + r[2] : '') }, r[1]);
+      wrap.appendChild(h('div', { class: 'fact' }, h('span', { class: 'k', text: r[0] }), val));
+    });
+    return wrap;
+  }
+  function dsec(title, iconName, kids) {
+    return h('div', { class: 'dsec' }, h('h4', null, iconName ? icon(iconName) : null, title), kids);
+  }
+  function spdBox(cls, icName, label, v) {
+    var p = bpsParts(v);
+    return h('div', { class: 'sp ' + cls }, h('span', null, icon(icName), label), h('b', null, p[0], p[1] ? h('small', { text: p[1] }) : null));
+  }
+  function speedBlock(d) {
+    return h('div', { class: 'spd' }, spdBox('dn', 'arrow-down', '下载', devRx(d)), spdBox('up', 'arrow-up', '上传', devTx(d)));
+  }
+  function copyBtn(label, value) {
+    return h('button', { type: 'button', class: 'btn ghost', title: value, onClick: function () { copyText(value); } }, icon('copy'), label);
+  }
+  function miniList(list) {
+    var wrap = h('div', { class: 'mini-list' });
+    list.forEach(function (d) {
+      wrap.appendChild(h('button', {
+        type: 'button', class: 'mini' + (isOnline(d) ? '' : ' off'), onClick: function () { select('dev:' + d.mac); }
+      },
+        h('i', { class: 'dot' }),
+        h('span', { class: 'nm', text: devName(d) }),
+        h('span', { class: 'rt', text: leafMetaShort(d) }),
+        h('span', { class: 'chev' }, icon('chevron-right'))
+      ));
+    });
+    return wrap;
+  }
+  function deviceTags(d) {
+    var tags = [];
+    if (d.role && ROLE_LABEL[d.role]) tags.push(h('span', { class: 'badge', text: ROLE_LABEL[d.role] }));
+    if (d.smart_home) tags.push(h('span', { class: 'badge violet', text: '智能家居' }));
+    if (d.uu_coexist) tags.push(h('span', { class: 'badge blue', text: '网易 UU 共存' }));
+    if (d.ignore_high_upload) tags.push(h('span', { class: 'badge muted', text: '已忽略高上传提示' }));
+    if (isPausedNow(d)) tags.push(h('span', { class: 'badge amber', text: '已暂停上网' }));
+    if (d.adblock_bypass) tags.push(h('span', { class: 'badge teal', text: '跳过域名过滤' }));
+    return tags;
+  }
+
+  function buildDeviceBody(body, d, m) {
+    var online = isOnline(d), paused = isPausedNow(d);
+    if (online) body.appendChild(speedBlock(d));
+    if (paused) body.appendChild(h('div', { class: 'hint amber', text: '已暂停上网' + (d.pause_until ? ' · 预计 ' + fmtClock(d.pause_until) + ' 恢复' : '') }));
+    if (!online) body.appendChild(h('div', { class: 'hint', text: '设备当前离线' + (d.last_seen ? '，最近在线时间：' + fmtSeenAbs(d.last_seen) : '') + '。' }));
+
+    var c = connType(d), band = normBand(d.wifi_band);
+    var connFacts = [['接入方式', accessTextFor(d, m)]];
+    if (d.ip) connFacts.push(['IP 地址', d.ip, 'mono']);
+    connFacts.push(['MAC 地址', String(d.mac || '').toUpperCase(), 'mono']);
+    if (c === 'wifi') {
+      if (fmtSignal(d.signal_dbm)) connFacts.push(['信号强度', fmtSignal(d.signal_dbm)]);
+      if (d.link_mbps) connFacts.push(['协商速率', fmtLinkMbps(d.link_mbps)]);
+      if (d.wifi_mode) connFacts.push(['Wi-Fi 模式', d.wifi_mode]);
+    }
+    if (c === 'wired') {
+      if (lanLabel(d)) connFacts.push(['接入端口', lanLabel(d)]);
+      if (d.link_mbps) connFacts.push(['协商速率', fmtLinkMbps(d.link_mbps)]);
+    }
+    if (d.interface) connFacts.push(['接口', d.interface]);
+    if (d.conn_count != null) connFacts.push(['连接数', d.conn_count + ' 条']);
+    if (online && d.uptime_seconds) connFacts.push(['在线时长', fmtDur(d.uptime_seconds)]);
+    if (!online && d.last_seen) connFacts.push(['最近在线', fmtSeenAbs(d.last_seen)]);
+    connFacts.push(['速率来源', rateSourceLabel(d.rate_source)]);
+    body.appendChild(dsec('接入与身份', 'network', facts(connFacts)));
+
+    var metaFacts = [];
+    if (d.hostname && d.hostname !== devName(d)) metaFacts.push(['主机名', d.hostname]);
+    if (d.vendor) metaFacts.push(['厂商', d.vendor]);
+    if (d.stock_alias && d.stock_alias !== devName(d)) metaFacts.push(['原厂备注', d.stock_alias]);
+    var tags = deviceTags(d);
+    if (tags.length) metaFacts.push(['标签与策略', h('span', { class: 'tags', style: { justifyContent: 'flex-end' } }, tags)]);
+    if (metaFacts.length) body.appendChild(dsec('备注与策略', 'tag', facts(metaFacts)));
+
+    var acts = [];
+    if (d.ip) acts.push(copyBtn('复制 IP', d.ip));
+    acts.push(copyBtn('复制 MAC', String(d.mac || '').toUpperCase()));
+    if (acts.length) body.appendChild(h('div', { class: 'act-row' }, acts));
+  }
+
+  function buildMeshBody(body, row, m) {
+    var n = row.node || {};
+    var bh = String(n.backhaul || row.backhaul || '').toLowerCase();
+    var f = [['角色', 'Mesh 子路由']];
+    if (n.model || n.stock_name) f.push(['型号', n.model || n.stock_name]);
+    if (bh === 'wired') {
+      f.push(['回程方式', '有线回程']);
+      if (n.port_label) f.push(['上级端口', String(n.port_label)]);
+      if (n.interface) f.push(['接口', n.interface]);
+      if (n.link_mbps) f.push(['链路速率', fmtLinkMbps(n.link_mbps)]);
+    } else if (bh === 'wireless') {
+      f.push(['回程方式', '无线回程' + (n.band ? ' · ' + n.band : '')]);
+      if (n.rssi_dbm) f.push(['回程信号', fmtSignal(n.rssi_dbm)]);
+      if (n.link_mbps) f.push(['链路速率', fmtLinkMbps(n.link_mbps)]);
+    } else f.push(['回程方式', '未知']);
+    if (n.ip) f.push(['IP 地址', n.ip, 'mono']);
+    if (n.mac) f.push(['MAC 地址', String(n.mac).toUpperCase(), 'mono']);
+    if (n.parent_name) f.push(['上级节点', n.parent_name]);
+    if (n.hops) f.push(['跳数', n.hops + ' 跳']);
+    if (n.client_count != null) f.push(['挂载终端', n.client_count + ' 台']);
+    if (n.uptime_seconds) f.push(['在线时长', fmtDur(n.uptime_seconds)]);
+    if (n.stock_name) f.push(['原厂名称', n.stock_name]);
+    body.appendChild(dsec('节点信息', 'router', facts(f)));
+
+    var clients = row.leaves || [];
+    body.appendChild(dsec('挂载终端 · ' + clients.length + ' 台', 'monitor-smartphone',
+      clients.length ? miniList(clients) : h('div', { class: 'dnote', text: row.online ? '当前没有设备挂在该子路由下。' : '子路由离线，终端信息可能不完整。' })));
+
+    if (row.device) {
+      var d = row.device;
+      body.appendChild(dsec('宿主机统计', 'activity', facts([
+        ['实时速率', '↓ ' + fmtBps(devRx(d)) + ' · ↑ ' + fmtBps(devTx(d))],
+        ['连接数', (d.conn_count != null ? d.conn_count : 0) + ' 条']
+      ])));
+    }
+    var acts = [];
+    if (n.ip) acts.push(copyBtn('复制 IP', n.ip));
+    if (n.mac) acts.push(copyBtn('复制 MAC', String(n.mac).toUpperCase()));
+    if (acts.length) body.appendChild(h('div', { class: 'act-row' }, acts));
+  }
+
+  function buildBandBody(body, row, m) {
+    var radio = row.radio;
+    var f = [];
+    if (radio) {
+      if (radio.iface) f.push(['射频接口', radio.iface]);
+      if (radio.band) f.push(['频段', radio.band]);
+      if (radio.channel) f.push(['信道', String(radio.channel)]);
+      if (radio.width_mhz) f.push(['频宽', radio.width_mhz + ' MHz']);
+      if (radio.tx_power_dbm) f.push(['发射功率', radio.tx_power_dbm + ' dBm']);
+      if (radio.client_count != null) f.push(['主机计数终端', radio.client_count + ' 台']);
+      if (radio.mlo) f.push(['MLO', '支持']);
+    }
+    if (f.length) body.appendChild(dsec('射频信息', 'wifi', facts(f)));
+    else body.appendChild(h('div', { class: 'hint', text: '宿主未返回该频段的射频信息（/v1/network radios），仅展示已关联终端。' }));
+    var leaves = row.leaves || [];
+    body.appendChild(dsec('关联终端 · ' + leaves.length + ' 台', 'monitor-smartphone',
+      leaves.length ? miniList(leaves) : h('div', { class: 'dnote', text: '当前没有终端关联在该频段。' })));
+  }
+
+  function buildWiredBody(body, row, m) {
+    var leaves = row.leaves || [];
+    var lanPorts = m.ports.filter(function (p) { return p.role === 'lan'; });
+    if (lanPorts.length) {
+      var portRows = lanPorts.map(function (p) {
+        var dev = deviceForPort(p, m);
+        return [p.port_summary || p.name, (p.link_up ? '已连接' : '未连接') + ' · ' + fmtLinkMbps(p.max_speed_mbps) + (dev ? ' · ' + devName(dev) : '')];
+      });
+      body.appendChild(dsec('LAN 端口', 'ethernet-port', facts(portRows)));
+    }
+    body.appendChild(dsec('有线终端 · ' + leaves.length + ' 台', 'cable',
+      leaves.length ? miniList(leaves) : h('div', { class: 'dnote', text: '当前没有有线终端。' })));
+  }
+
+  function buildRootBody(body, m) {
+    var net = m.net;
+    body.appendChild(dsec('主路由', 'router', facts([
+      ['型号', net.model || '—'],
+      ['角色', '主路由' + (net.host_vendor ? ' · ' + net.host_vendor : '')],
+      net.lan_ip ? ['LAN IP', net.lan_ip, 'mono'] : null,
+      net.lan_cidr ? ['LAN 网段', net.lan_cidr, 'mono'] : null,
+      net.lan_bridge ? ['网桥接口', net.lan_bridge] : null,
+      net.wan_iface ? ['WAN 接口', net.wan_iface] : null,
+      net.hw_tier ? ['硬件档位', net.hw_tier] : null,
+      net.dns_port ? ['本地 DNS 端口', String(net.dns_port)] : null
+    ])));
+
+    var s = m.stats;
+    body.appendChild(dsec('承载概况', 'activity', facts([
+      ['终端设备', s.total + ' 台（在线 ' + s.online + ' · 离线 ' + s.offline + '）'],
+      ['无线 / 有线', s.wifi + ' 台 / ' + s.wired + ' 台'],
+      ['挂载 Mesh 子路由', s.meshTotal ? (s.meshOnline + '/' + s.meshTotal + ' 在线 · ' + s.meshClients + ' 台终端') : '无'],
+      ['物理端口', s.portTotal ? (s.portUp + '/' + s.portTotal + ' 在用') : '宿主未提供'],
+      ['射频', m.radios.length ? m.radios.map(function (r) { return r.band + (r.channel ? ' CH' + r.channel : ''); }).join(' · ') : '宿主未提供']
+    ])));
+
+    body.appendChild(dsec('终端实时速率', 'zap', facts([
+      ['下载', fmtBps(s.rxSum) + '（各终端合计）'],
+      ['上传', fmtBps(s.txSum) + '（各终端合计）']
+    ])));
+  }
+
+  function buildWanBody(body, m) {
+    var net = m.net;
+    var wanPorts = m.ports.filter(function (p) { return p.role === 'wan'; });
+    var f = [['WAN 接口', net.wan_iface || '未识别']];
+    if (net.lan_bridge) f.push(['下游网桥', net.lan_bridge]);
+    if (net.host_vendor) f.push(['主机厂商', net.host_vendor]);
+    body.appendChild(dsec('出口信息', 'globe', facts(f)));
+    if (wanPorts.length) {
+      body.appendChild(dsec('WAN 物理端口', 'ethernet-port', facts(wanPorts.map(function (p) {
+        return [p.port_summary || p.name, (p.link_up ? '已连接' : '未连接') + ' · ' + fmtLinkMbps(p.max_speed_mbps)];
+      }))));
+    }
+    body.appendChild(h('div', { class: 'dnote', text: '仅展示宿主 host_api 提供的只读信息；宽带账号、拨号凭据与公网 IP 不在本插件的读取范围。' }));
+  }
+
+  function deviceForPort(port, m) {
+    if (!port || !m) return null;
+    var label = String(port.port_summary || '');
+    var mNum = /eth(\d+)/.exec(String(port.name || ''));
+    var want = mNum ? 'LAN' + mNum[1] : '';
+    for (var i = 0; i < m.devices.length; i++) {
+      var d = m.devices[i];
+      if (d.is_mesh_node) continue;
+      var ll = lanLabel(d);
+      if (!ll) continue;
+      if (label && label.indexOf(ll) >= 0) return d;
+      if (want && ll === want) return d;
+    }
+    return null;
+  }
+
+  /* ============================================================
+   * 抽屉：流体展开 / 收缩 / 拖拽关闭（Apple sheet 参数：阻尼 0.8 · 响应 0.3s）
+   * ============================================================ */
+  function drawerOffsets() {
+    var dr = $('#drawer');
+    if (isNarrow()) return { x: 0, y: Math.max(380, (dr.offsetHeight || 460) + 48) };
+    return { x: (dr.offsetWidth || 376) + 28, y: 0 };
+  }
+  function setDrawerProgress(p, o) {
+    var dr = $('#drawer'), off = drawerOffsets();
+    state.drawerP = p;
+    state.drawerO = o == null ? (1 - .6 * Math.min(1, Math.max(0, p))) : o;
+    dr.style.transform = 'translate3d(' + (off.x * p).toFixed(2) + 'px,' + (off.y * p).toFixed(2) + 'px,0)';
+    dr.style.opacity = String(state.drawerO);
+  }
+  function syncScrim(on) {
+    var sc = $('#scrim'); if (!sc) return;
+    if (on && isNarrow()) {
+      sc.hidden = false;
+      requestAnimationFrame(function () { if (state.drawerOpen) sc.classList.add('on'); });
+    } else {
+      sc.classList.remove('on');
+      setTimeout(function () { if (!state.drawerOpen) sc.hidden = true; }, 300);
+    }
+  }
+  function focusDrawer() {
+    var btn = $('#drawer .drawer-head .iconbtn');
+    if (btn) { try { btn.focus({ preventScroll: true }); } catch (e) { try { btn.focus(); } catch (e2) {} } }
+  }
+  function restoreFocus() {
+    var el = state.lastFocus;
+    state.lastFocus = null;
+    if (el && el.isConnected && typeof el.focus === 'function') { try { el.focus({ preventScroll: true }); } catch (e) {} }
+  }
+  // 展开：从触发方向滑入；若上一次收缩动画尚未结束，从当前露出位置接续（可中途打断）
+  function openDrawerFluid() {
+    var dr = $('#drawer');
+    var wasHidden = dr.hidden;
+    state.drawerOpen = true;
+    dr.dataset.open = '1';
+    cancelSpring('drawer');
+    dr.hidden = false;
+    var p0 = (wasHidden || state.drawerP >= 1) ? 1 : state.drawerP;
+    if (p0 >= 1) setDrawerProgress(1, .35);
+    syncScrim(true);
+    focusDrawer();
+    if (reducedMotion()) { setDrawerProgress(0, 1); return; }
+    var travel = isNarrow() ? drawerOffsets().y : drawerOffsets().x;
+    springTo('drawer', { from: p0, to: 0, damping: SPRING.sheet.damping, response: SPRING.sheet.response,
+      eps: .35 / travel, veps: 8 / travel,
+      update: function (p) { setDrawerProgress(p); },
+      done: function () { setDrawerProgress(0, 1); }
+    });
+  }
+  // 收起：与入场路径对称；支持传入当前进度与释放速度（拖拽 / 轻扫关闭时移交动量）
+  function closeDrawerFluid() {
+    var dr = $('#drawer');
+    if (!state.drawerOpen) {
+      if (state.drawerKick) state.drawerKick = null;
+      if (!springRafs.drawer) { dr.hidden = true; clear(dr); }
+      return;
+    }
+    state.drawerOpen = false;
+    dr.dataset.open = '0';
+    cancelSpring('drawer');
+    settlePanToBounds();
+    var kick = state.drawerKick; state.drawerKick = null;
+    var p0 = kick ? kick.p : state.drawerP;
+    var vel = kick ? kick.v : 0;
+    syncScrim(false);
+    if (reducedMotion()) { setDrawerProgress(1, .35); dr.hidden = true; restoreFocus(); return; }
+    var travel = isNarrow() ? drawerOffsets().y : drawerOffsets().x;
+    springTo('drawer', { from: p0, to: 1, velocity: vel, damping: SPRING.close.damping, response: SPRING.close.response,
+      eps: .35 / travel, veps: 8 / travel,
+      update: function (p) { setDrawerProgress(p); },
+      done: function () {
+        if (!state.drawerOpen) { dr.hidden = true; setDrawerProgress(1, .35); clear(dr); }
+        restoreFocus();
+      }
+    });
+  }
+  // 拖拽关闭：1:1 跟手 + 抓取偏移 + 反方向橡胶阻力 + 释放时动量投射决定关闭或弹回
+  function bindDrawerDrag() {
+    var dr = $('#drawer');
+    var drag = null;
+    dr.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || !state.drawerOpen) return;
+      if (e.target.closest && e.target.closest('button')) return;
+      if (!(e.target.closest && (e.target.closest('.drawer-head') || e.target.closest('.grabber')))) return;
+      var axis = isNarrow() ? 'y' : 'x';
+      cancelSpring('drawer');
+      drag = { id: e.pointerId, axis: axis, x: e.clientX, y: e.clientY, baseP: state.drawerP, p: state.drawerP,
+               vel: makeVelocity(), off: drawerOffsets() };
+      beginGesture();
+      drag.vel.push(e.clientX, e.clientY, performance.now());
+      try { dr.setPointerCapture(e.pointerId); } catch (err) {}
+      dr.classList.add('dragging');
+    });
+    dr.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var delta = drag.axis === 'y' ? (e.clientY - drag.y) : (e.clientX - drag.x);
+      var size = drag.axis === 'y' ? drag.off.y : drag.off.x;
+      var p = drag.baseP + delta / size;
+      if (p < 0) p = -rubberBand(-p * size, 220) / size * .4;
+      else if (p > 1) p = 1 + rubberBand((p - 1) * size, 170) / size;
+      drag.p = p;
+      setDrawerProgress(p);
+      drag.vel.push(e.clientX, e.clientY, performance.now());
+    });
+    function end(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var d = drag; drag = null;
+      dr.classList.remove('dragging');
+      try { dr.releasePointerCapture(e.pointerId); } catch (err) {}
+      endGesture();
+      var v = d.vel.v();
+      var vAxis = d.axis === 'y' ? v.y : v.x;
+      var size = d.axis === 'y' ? d.off.y : d.off.x;
+      var p = d.p;
+      var projected = p + projectMomentum(vAxis, .99) / size;
+      if (reducedMotion()) {
+        if (projected > .5) { state.drawerP = p; state.drawerKick = { p: 1, v: 0 }; select(null); }
+        else { setDrawerProgress(0, 1); }
+        return;
+      }
+      if (projected > .42 || vAxis > 700) {
+        state.drawerKick = { p: p, v: vAxis / size };   // 速度移交：剩余路程沿用松手速度
+        select(null);
+      } else {
+        springTo('drawer', { from: p, to: 0, velocity: vAxis / size, damping: SPRING.sheet.damping, response: SPRING.sheet.response,
+          eps: .35 / size, veps: 8 / size,
+          update: function (q) { setDrawerProgress(q); },
+          done: function () { setDrawerProgress(0, 1); }
+        });
+      }
+    }
+    dr.addEventListener('pointerup', end);
+    dr.addEventListener('pointercancel', end);
+  }
+
+  function renderDrawer() {
+    var dr = $('#drawer');
+    if (!dr) return;
+    var m = state.model;
+    if (!m || !state.sel || !state.data) {
+      delete dr.dataset.sel;
+      if (state.drawerOpen) closeDrawerFluid();
+      else if (dr.hidden) clear(dr);
+      return;
+    }
+    var prevSel = dr.dataset.sel;
+    var prevScroll = 0;
+    var oldBody = $('.drawer-body', dr);
+    if (oldBody && prevSel === state.sel) prevScroll = oldBody.scrollTop;
+
+    var sel = state.sel, head = null, build = null;
+    if (sel === 'wan') {
+      head = { glyph: 'globe', tone: 'teal', title: '互联网出口', sub: m.net.wan_iface ? 'WAN · ' + m.net.wan_iface : 'WAN 接口未识别' };
+      build = function (body) { buildWanBody(body, m); };
+    } else if (sel === 'root') {
+      head = { glyph: 'router', tone: 'primary', title: m.net.model || '主路由', sub: '主路由 · ' + (m.net.lan_ip || '—') };
+      build = function (body) { buildRootBody(body, m); };
+    } else if (sel.indexOf('dev:') === 0) {
+      var d = m.byMac[sel.slice(4)];
+      if (d) {
+        var online = isOnline(d), paused = isPausedNow(d);
+        head = {
+          glyph: iconKeyFor(d), tone: online ? (paused ? 'amber' : 'blue') : 'muted',
+          title: devName(d), sub: (online ? (paused ? '已暂停上网' : '在线') : '离线') + ' · ' + accessTextFor(d, m)
+        };
+        build = function (body) { buildDeviceBody(body, d, m); };
+      }
+    } else {
+      var row = findMeshRow(sel);
+      if (row) {
+        if (row.kind === 'mesh') {
+          head = { glyph: 'router', tone: row.online ? 'violet' : 'amber', title: row.title, sub: row.sub };
+          build = function (body) { buildMeshBody(body, row, m); };
+        } else if (row.kind === 'band') {
+          head = { glyph: 'wifi', tone: 'blue', title: row.title, sub: row.sub };
+          build = function (body) { buildBandBody(body, row, m); };
+        } else if (row.kind === 'wired') {
+          head = { glyph: 'ethernet-port', tone: 'teal', title: row.title, sub: row.sub };
+          build = function (body) { buildWiredBody(body, row, m); };
+        } else {
+          head = { glyph: 'circle-help', tone: 'muted', title: row.title, sub: row.sub };
+          build = function (body) {
+            body.appendChild(dsec('终端 · ' + row.leaves.length + ' 台', 'monitor-smartphone', miniList(row.leaves)));
+          };
+        }
+      }
+    }
+    if (!head) {
+      delete dr.dataset.sel;
+      if (state.drawerOpen) closeDrawerFluid();
+      return;
+    }
+
+    clear(dr);
+    dr.appendChild(h('div', { class: 'grabber', 'aria-hidden': 'true' }));
+    dr.appendChild(h('div', { class: 'drawer-head' },
+      h('span', { class: 'dglyph ' + head.tone }, icon(head.glyph)),
+      h('div', { class: 'dtitle' }, h('b', { text: head.title }), h('small', { text: head.sub })),
+      h('button', { type: 'button', class: 'iconbtn', title: '关闭（Esc）', 'aria-label': '关闭详情', onClick: function () { select(null); } }, icon('x'))
+    ));
+    var body = h('div', { class: 'drawer-body' });
+    build(body);
+    dr.appendChild(body);
+    dr.dataset.sel = state.sel;
+    if (prevScroll) body.scrollTop = prevScroll;
+    if (!state.drawerOpen) openDrawerFluid();
+  }
+
+  /* ============================================================
+   * 渲染：底部信息卡（端口 / 频段 / Mesh / 最近变化）
+   * ============================================================ */
+  function infoCard(iconName, title, badgeText, children) {
+    return h('section', { class: 'card info' },
+      h('div', { class: 'card-head' },
+        h('h3', null, icon(iconName), title),
+        badgeText ? h('span', { class: 'badge muted', text: badgeText }) : null
+      ),
+      children
+    );
+  }
+
+  function portsCard(m) {
+    var kids = [];
+    if (!m.ports.length) {
+      kids.push(h('div', { class: 'empty-sm', text: '宿主未提供物理端口信息（需要 ZTEPlus v2.4.4+ 的 /v1/network ports 字段）。' }));
+    } else {
+      m.ports.forEach(function (p) {
+        var dev = deviceForPort(p, m);
+        kids.push(h('button', {
+          type: 'button', class: 'irow', title: dev ? ('查看 ' + devName(dev)) : (p.link_up ? '查看有线终端' : '该端口未连接设备'),
+          onClick: function () { if (dev) select('dev:' + dev.mac); else if (p.role === 'lan') select('wired'); }
+        },
+          h('i', { class: 'dot' + (p.link_up ? '' : ' off') }),
+          h('span', { class: 'nm' },
+            h('b', { text: (p.port_summary || p.name) + ' · ' + String(p.role || 'port').toUpperCase() }),
+            h('small', { text: p.link_up ? (dev ? devName(dev) : '已连接') : '未连接' })
+          ),
+          h('span', { class: 'val' }, fmtLinkMbps(p.max_speed_mbps) || '—')
+        ));
+      });
+    }
+    return infoCard('ethernet-port', '物理端口', m.stats.portUp + '/' + m.stats.portTotal + ' 在用', kids);
+  }
+
+  function radiosCard(m) {
+    var kids = [];
+    if (!m.radios.length) {
+      kids.push(h('div', { class: 'empty-sm', text: m.stats.wifi ? '宿主未提供射频信息（radios），拓扑按终端频段自动归组。' : '当前没有无线终端。' }));
+      if (m.stats.wifi) {
+        Object.keys(m.stats.bandCount).forEach(function (b) {
+          kids.push(h('button', { type: 'button', class: 'irow', onClick: function () { select('band:' + b); } },
+            h('i', { class: 'dot' }),
+            h('span', { class: 'nm' }, h('b', { text: bandLabel(b) }), h('small', { text: '信道信息不可用' })),
+            h('span', { class: 'val' }, h('b', { text: m.stats.bandCount[b] + ' 台' }))
+          ));
+        });
+      }
+    } else {
+      m.radios.forEach(function (r) {
+        var b = normBand(r.band) || r.band || '';
+        var parts = [];
+        if (r.channel) parts.push('信道 ' + r.channel);
+        if (r.width_mhz) parts.push(r.width_mhz + ' MHz');
+        if (r.tx_power_dbm) parts.push(r.tx_power_dbm + ' dBm');
+        if (r.mlo) parts.push('MLO');
+        var brow = findMeshRow('band:' + (b || 'unknown'));
+        var n = brow ? brow.leaves.length : 0;
+        kids.push(h('button', { type: 'button', class: 'irow', onClick: function () { select('band:' + (b || 'unknown')); } },
+          h('i', { class: 'dot' }),
+          h('span', { class: 'nm' }, h('b', { text: bandLabel(b) + (r.iface ? ' · ' + r.iface : '') }), h('small', { text: parts.join(' · ') || '射频信息有限' })),
+          h('span', { class: 'val' }, h('b', { text: n + ' 台' }))
+        ));
+      });
+    }
+    return infoCard('wifi', '无线频段', m.radios.length ? m.radios.length + ' 个射频' : '', kids);
+  }
+
+  function meshCard(m) {
+    var kids = [];
+    m.meshNodes.forEach(function (n) {
+      var row = findMeshRow(n._key);
+      kids.push(h('button', { type: 'button', class: 'irow', onClick: function () { select(n._key); } },
+        h('i', { class: 'dot' + (n.online === false ? ' off' : '') }),
+        h('span', { class: 'nm' }, h('b', { text: n.alias || n.name || 'Mesh 子路由' }), h('small', { text: row ? row.sub : '' })),
+        h('span', { class: 'val' }, h('b', { text: (row ? row.leaves.length : 0) + ' 台' }))
+      ));
+    });
+    return infoCard('router', 'Mesh 子路由', m.stats.meshOnline + '/' + m.stats.meshTotal + ' 在线', kids);
+  }
+
+  function changesCard(m) {
+    var kids = [];
+    var list = m.changes.slice(0, 8);
+    if (!list.length) {
+      kids.push(h('div', { class: 'empty-sm', text: '自插件启动以来暂无设备上线 / 离线记录。后台每 10 秒比对一次在线状态。' }));
+    } else {
+      list.forEach(function (c) {
+        var label = c.type === 'online' ? '上线' : (c.type === 'offline' ? '离线' : '新设备');
+        var ic = c.type === 'online' ? 'arrow-up' : (c.type === 'offline' ? 'arrow-down' : 'plus');
+        kids.push(h('div', { class: 'chg ' + (c.type === 'online' ? 'on' : c.type === 'offline' ? 'off' : 'new') },
+          h('span', { class: 't', text: fmtClock(c.t) }),
+          h('span', { class: 'ic' }, icon(ic)),
+          h('span', { class: 'nm', text: c.name || c.mac || '未知设备' }),
+          h('span', { class: 'w', text: label })
+        ));
+      });
+    }
+    return infoCard('history', '最近变化', m.changes.length ? '共 ' + m.changes.length + ' 条' : '', kids);
+  }
+
+  function renderCards() {
+    var wrap = $('#cards'); clear(wrap);
+    var m = state.model; if (!m) return;
+    wrap.appendChild(portsCard(m));
+    wrap.appendChild(radiosCard(m));
+    if (m.meshNodes.length) wrap.appendChild(meshCard(m));
+    wrap.appendChild(changesCard(m));
+  }
+
+  function renderFootPage() {
+    var el = $('#pageFoot'); clear(el);
+    var m = state.model;
+    el.appendChild(h('span', { text: '数据：host_api /v1/network · /v1/devices（只读）' }));
+    if (m && m.generatedAt) el.appendChild(h('span', { text: '快照时间 ' + fmtClock(m.generatedAt) + ':' + pad2(new Date(m.generatedAt * 1000).getSeconds()) }));
+    el.appendChild(h('span', { text: '插件不会修改路由器配置' }));
+    el.appendChild(h('span', { text: '端口 / 频段 / Mesh 字段需要 ZTEPlus v2.4.4+ 与 zteplus-box ≥ 2.5.0' }));
+  }
+
+  /* ============================================================
+   * 自动刷新 & 加载
+   * ============================================================ */
+  function renderAll() {
+    renderHero();
+    renderBanner();
+    renderKpis();
+    renderFilters();
+    $('#board').setAttribute('data-view', state.view);
+    $('#stage').hidden = state.view !== 'topo';
+    $('#listwrap').hidden = state.view !== 'list';
+    if (state.view === 'topo') renderScene(); else renderList();
+    renderCards();
+    renderFoot();
+    renderFootPage();
+    renderDrawer();
+    applyTransform();
+    syncSelectionUI();
+    applyHighlight();
+  }
+
+  function fetchApi(path) {
+    var sdk = window.ZTEPlusSDK;
+    if (sdk && typeof sdk.api === 'function') return sdk.api(path);
+    return fetch(path, { credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
+
+  function load(force) {
+    if (state.loading) { state.pendingForce = state.pendingForce || !!force; return; }
+    state.loading = true;
+    var btn = $('#btnRefresh');
+    if (btn) btn.classList.add('spin');
+    var path = 'api/topology' + (force ? '?refresh=1' : '');
+    fetchApi(path).then(function (data) {
+      if (!data || typeof data !== 'object') throw new Error('返回数据格式异常');
+      state.data = data;
+      state.model = buildModel(data);
+      state.loadedAt = Date.now();
+      state.lastError = null;
+      if (state.sel) {
+        // 选中对象已不存在时关闭抽屉
+        var alive = state.sel === 'wan' || state.sel === 'root' || state.model.byMac[state.sel.slice(4)] || findMeshRow(state.sel);
+        if (!alive) state.sel = null;
+      }
+      if (state.gesture > 0) state.pendingRender = true;   // 手势优先：松手后再重建，避免 pointercancel 打断
+      else renderAll();
+    }).catch(function (err) {
+      state.lastError = (err && err.message) ? err.message : String(err);
+      renderBanner();
+    }).then(function () {
+      state.loading = false;
+      if (btn) btn.classList.remove('spin');
+      if (state.pendingForce) { state.pendingForce = false; load(true); }
+    });
+  }
+
+  var tickTimer = 0;
+  function updateTicker() {
+    var upd = $('#heroUpd'), live = $('#heroLive'), liveText = $('#heroLiveText');
+    if (state.lastError) {
+      if (live) live.style.color = 'var(--red)';
+      if (liveText) liveText.textContent = '连接中断';
+      if (upd) upd.textContent = '';
+      return;
+    }
+    if (live) live.style.color = '';
+    if (liveText) liveText.textContent = '每 5 秒刷新';
+    if (upd) upd.textContent = state.loadedAt ? ('更新于 ' + Math.max(0, Math.round((Date.now() - state.loadedAt) / 1000)) + ' 秒前') : '';
+  }
+
+  /* ============================================================
+   * 事件绑定 & 启动
+   * ============================================================ */
+  function bindUi() {
+    $$('#viewSeg button').forEach(function (b) {
+      b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
+    });
+    var input = $('#searchInput'), clearBtn = $('#searchClear');
+    var debounce = 0;
+    input.addEventListener('input', function () {
+      var v = input.value.trim().toLowerCase();
+      clearBtn.hidden = !input.value;
+      clearTimeout(debounce);
+      debounce = setTimeout(function () {
+        state.query = v;
+        if (state.view === 'topo') { applyQueryToScene(); drawEdges(); applyHighlight(); }
+        else renderList();
+      }, 120);
+    });
+    clearBtn.addEventListener('click', function () {
+      input.value = ''; clearBtn.hidden = true; state.query = '';
+      if (state.view === 'topo') { applyQueryToScene(); drawEdges(); applyHighlight(); } else renderList();
+      input.focus();
+    });
+
+    $('#btnRefresh').addEventListener('click', function () { load(true); });
+    $('#btnLegend').addEventListener('click', function (e) {
+      e.stopPropagation();
+      var pop = $('#legendPop');
+      pop.hidden = !pop.hidden;
+    });
+    $('#zoomIn').addEventListener('click', function () { animateZoom(1.15); });
+    $('#zoomOut').addEventListener('click', function () { animateZoom(1 / 1.15); });
+    $('#zoomFit').addEventListener('click', function () { resetView(); });
+    var scrim = $('#scrim');
+    if (scrim) scrim.addEventListener('click', function () { if (state.sel) select(null); });
+
+    document.addEventListener('click', function (e) {
+      var pop = $('#legendPop');
+      if (pop && !pop.hidden && !(e.target.closest && (e.target.closest('#legendPop') || e.target.closest('#btnLegend')))) pop.hidden = true;
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        var pop = $('#legendPop');
+        if (pop && !pop.hidden) { pop.hidden = true; return; }
+        if (state.sel) select(null);
+      }
+    });
+
+    var resizeTimer = 0, lastNarrow = isNarrow();
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        var narrow = isNarrow();
+        if (narrow !== lastNarrow) {
+          lastNarrow = narrow;
+          state.narrow = narrow;
+          if (state.view === 'topo') renderScene(); else renderList();
+          if (state.drawerOpen) { cancelSpring('drawer'); setDrawerProgress(0, 1); }
+        }
+        fitStage();
+        clampPan();
+        drawEdges();
+        applyHighlight();
+      }, 140);
+    });
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) load(false);
+    });
+
+    buildLegendPop();
+  }
+
+  function buildLegendPop() {
+    var pop = $('#legendPop');
+    if (!pop) return;
+    clear(pop);
+    pop.appendChild(h('h5', { text: '图例与数据说明' }));
+    pop.appendChild(h('div', { class: 'row' }, h('i', { class: 'dot g', style: { width: '7px', height: '7px', borderRadius: '50%', background: 'var(--green)', display: 'inline-block' } }), '绿色圆点 = 在线终端'));
+    pop.appendChild(h('div', { class: 'row' }, h('i', { class: 'dot a', style: { width: '7px', height: '7px', borderRadius: '50%', background: 'var(--amber)', display: 'inline-block' } }), '琥珀色圆点 = 已暂停上网'));
+    pop.appendChild(h('div', { class: 'row' }, h('i', { style: { width: '7px', height: '7px', borderRadius: '50%', background: 'var(--muted)', display: 'inline-block' } }), '灰色圆点 + 虚线框 = 离线终端'));
+    pop.appendChild(h('div', { class: 'row' }, h('span', { class: 'ln', style: { width: '22px', borderTop: '2px solid var(--muted)', display: 'inline-block' } }), '实线 = 有线链路'));
+    pop.appendChild(h('div', { class: 'row' }, h('span', { style: { width: '22px', borderTop: '2px dashed var(--muted)', display: 'inline-block' } }), '虚线 = 无线回程'));
+    pop.appendChild(h('div', { class: 'row' }, h('span', { style: { width: '22px', borderTop: '2px dashed var(--primary)', display: 'inline-block' } }), '流动虚线 = 链路当前有流量'));
+    pop.appendChild(h('p', { style: { margin: '8px 0 0', paddingTop: '8px', borderTop: '1px solid var(--line)' }, text: '拓扑由插件后台聚合 host_api 的 /v1/network 与 /v1/devices 生成：主路由 → 接入点（Mesh 子路由 / 有线端口 / 2.4 GHz、5 GHz 射频）→ 终端。全程只读，不修改路由器配置。' }));
+    pop.appendChild(h('p', { style: { margin: '6px 0 0' }, text: '点击任意节点或终端打开右侧详情面板；单击空白处或按 Esc 关闭。' }));
+  }
+
+  function init() {
+    hydrateIcons(document);
+    var btnRef = $('#btnRefresh'); if (btnRef) btnRef.appendChild(icon('refresh-cw'));
+    var legendBtn = $('#btnLegend'); if (legendBtn) legendBtn.appendChild(icon('info'));
+    var zOut = $('#zoomOut'); if (zOut) zOut.appendChild(icon('minus'));
+    var zIn = $('#zoomIn'); if (zIn) zIn.appendChild(icon('plus'));
+    var zFit = $('#zoomFit'); if (zFit) zFit.appendChild(icon('scan'));
+    var sc = $('#searchClear'); if (sc) sc.appendChild(icon('x'));
+    var hg = $('#heroGlyph'); if (hg) hg.appendChild(icon('waypoints'));
+
+    try {
+      var saved = localStorage.getItem(PREF_KEY);
+      if (saved === 'list' || saved === 'topo') state.view = saved;
+    } catch (e) {}
+    state.narrow = isNarrow();
+    var emptyEl = $('#stageEmpty');
+    emptyEl.hidden = false;
+    emptyEl.textContent = '正在读取宿主网络信息…';
+
+    bindUi();
+    bindStage();
+    bindDrawerDrag();
+    updateTicker();
+    load(false);
+    setInterval(function () { updateTicker(); }, 1000);
+    setInterval(function () { if (!document.hidden) load(false); }, 5000);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

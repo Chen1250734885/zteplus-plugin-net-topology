@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>网络拓扑</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css">
+  <link rel="stylesheet" href="./style.css">
+  <script src="/api/v1/rpkg-sdk/bridge.js" defer></script>
+  <script src="./icons.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="hero card" id="hero">
+      <div class="hero-main">
+        <span class="hero-glyph" id="heroGlyph" aria-hidden="true"></span>
+        <div class="hero-text">
+          <div class="hero-title">
+            <h1>网络拓扑</h1>
+            <span class="badge blue" id="heroModel">读取中</span>
+            <span class="badge muted" id="heroTier" hidden></span>
+          </div>
+          <div class="hero-sub" id="heroSub">正在读取宿主网络信息…</div>
+        </div>
+      </div>
+      <div class="hero-side">
+        <span class="live" id="heroLive"><i class="pulse"></i><span id="heroLiveText">每 5 秒刷新</span></span>
+        <span class="upd" id="heroUpd"></span>
+        <button type="button" class="iconbtn" id="btnRefresh" title="立即刷新" aria-label="立即刷新"></button>
+      </div>
+    </header>
+
+    <div id="banner" aria-live="polite"></div>
+
+    <section class="kpis" id="kpis" aria-label="网络概况"></section>
+
+    <section class="board card" id="board" aria-label="网络拓扑视图">
+      <div class="toolbar">
+        <div class="tb-left">
+          <div class="seg" id="viewSeg" role="group" aria-label="视图切换">
+            <button type="button" data-view="topo" aria-pressed="true"><span class="seg-ico" data-ico="waypoints"></span>拓扑图</button>
+            <button type="button" data-view="list" aria-pressed="false"><span class="seg-ico" data-ico="list"></span>列表</button>
+          </div>
+          <div class="chips" id="filters" role="group" aria-label="设备筛选"></div>
+        </div>
+        <div class="tb-right">
+          <label class="search" for="searchInput">
+            <span class="search-ico" data-ico="search"></span>
+            <input id="searchInput" type="search" placeholder="搜索名称、IP 或 MAC" autocomplete="off" spellcheck="false">
+            <button type="button" class="search-clear" id="searchClear" aria-label="清空搜索" hidden></button>
+          </label>
+          <button type="button" class="iconbtn" id="btnLegend" title="图例与数据说明" aria-label="图例与数据说明"></button>
+          <div class="zoomer" id="zoomer" role="group" aria-label="画布缩放">
+            <button type="button" id="zoomOut" title="缩小" aria-label="缩小"></button>
+            <span class="pct" id="zoomPct">100%</span>
+            <button type="button" id="zoomIn" title="放大" aria-label="放大"></button>
+            <span class="zsep"></span>
+            <button type="button" id="zoomFit" title="重置视图" aria-label="重置视图"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="board-body">
+        <div class="stage" id="stage">
+          <div class="scene" id="scene">
+            <svg class="edges" id="edges" aria-hidden="true"></svg>
+            <div class="flow" id="flow"></div>
+          </div>
+          <div class="stage-hint glass" id="stageHint">拖动画布平移 · 滚轮缩放 · 点击节点查看详情</div>
+          <div class="stage-empty" id="stageEmpty" hidden></div>
+        </div>
+        <div class="listwrap" id="listwrap" hidden></div>
+        <aside class="drawer glass" id="drawer" role="dialog" aria-label="节点详情" hidden></aside>
+        <div class="legend-pop glass" id="legendPop" hidden></div>
+      </div>
+
+      <div class="canvas-foot" id="foot"></div>
+    </section>
+
+    <section class="cards" id="cards" aria-label="线路与端口"></section>
+
+    <div class="scrim" id="scrim" hidden></div>
+
+    <footer class="page-foot" id="pageFoot"></footer>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+</body>
+</html>

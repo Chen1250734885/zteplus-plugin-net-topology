@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>宿主嵌入模拟</title>
+<style>
+  html, body { margin: 0; background: #111214; color: #eef1f5; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+  .host { padding: 14px 18px 26px; }
+  .hostbar { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #8a95a6; margin-bottom: 10px; }
+  .hostbar b { color: #eef1f5; font-size: 14px; font-weight: 600; }
+  iframe { width: 100%; border: 0; display: block; min-height: 500px; background: transparent; }
+</style>
+</head>
+<body>
+  <div class="host">
+    <div class="hostbar"><b>ZTEPlus</b><span>宿主页面模拟 · 插件中心 → 菜单挂载「网络拓扑」iframe（data-theme="dark"）</span></div>
+    <iframe id="fr" src="/"></iframe>
+  </div>
+  <script>
+    var fr = document.getElementById('fr');
+    window.addEventListener('message', function (e) {
+      if (!e.data || e.source !== fr.contentWindow) return;
+      if (e.data.type === 'zteplus-rpkg-height' && typeof e.data.height === 'number') fr.style.height = e.data.height + 'px';
+      if (e.data.type === 'zteplus-rpkg-toast') console.log('host toast:', e.data.message);
+    });
+  </script>
+</body>
+</html>

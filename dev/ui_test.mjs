@@ -1,0 +1,401 @@
+/* 交互自测：基础行为 + Apple 流体交互（弹簧入场/拖拽关闭/动量投射/橡胶边界/减弱动效） */
+import puppeteer from 'puppeteer-core'
+
+const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
+const BASE = 'http://127.0.0.1:8787/'
+const browser = await puppeteer.launch({ executablePath: CHROME, headless: true })
+
+const errors = []
+const results = []
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+async function newPage(w = 1200, h = 1000, opts = {}) {
+  const page = await browser.newPage()
+  await page.setViewport({ width: w, height: h, isMobile: !!opts.mobile, hasTouch: !!opts.mobile })
+  const features = [{ name: 'prefers-color-scheme', value: 'dark' }]
+  if (opts.reducedMotion) features.push({ name: 'prefers-reduced-motion', value: 'reduce' })
+  await page.emulateMediaFeatures(features)
+  await page.evaluateOnNewDocument(() => { try { localStorage.removeItem('rpkg:net-topology:view') } catch (e) {} })
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (m) => { if (m.type() === 'error' && !/favicon/.test(m.text())) errors.push(m.text()) })
+  await page.goto(BASE, { waitUntil: 'networkidle0' })
+  await sleep(800)
+  return page
+}
+
+function checker() {
+  const list = []
+  async function check(name, fn) {
+    try {
+      const detail = await fn()
+      list.push({ name, ok: true, detail })
+    } catch (e) {
+      list.push({ name, ok: false, detail: e.message })
+    }
+  }
+  return { list, check }
+}
+
+async function emptyPoint(page) {
+  return page.evaluate(() => {
+    const st = document.getElementById('stage'), r = st.getBoundingClientRect()
+    for (let fy = 0.92; fy >= 0.08; fy -= 0.04) {
+      for (let fx = 0.04; fx <= 0.96; fx += 0.03) {
+        const x = r.left + r.width * fx, y = r.top + r.height * fy
+        const el = document.elementFromPoint(x, y)
+        if (el && el !== st && !(el.closest && el.closest('button')) && !(el.closest && el.closest('.drawer'))) return { x, y }
+      }
+    }
+    return null
+  })
+}
+
+function txy(str) {
+  const m = /matrix\(([^)]+)\)/.exec(str || '')
+  if (!m) return { x: 0, y: 0, scale: 1 }
+  const p = m[1].split(',').map(Number)
+  return { x: p[4], y: p[5], scale: p[0] }
+}
+
+/* ============================ 桌面：基础行为 + 流体交互 ============================ */
+{
+  const page = await newPage(1200, 1000)
+  const { list, check } = checker()
+
+  await check('初始渲染：4 个接入节点 / 20 个终端 chip / 21 台设备', async () => {
+    const r = await page.evaluate(() => ({
+      rows: document.querySelectorAll('.frow').length,
+      leaves: document.querySelectorAll('.leaf').length,
+      kpi: document.querySelector('#kpis .kpi .v').textContent.trim(),
+      edges: document.querySelectorAll('.edges path').length,
+      flow: document.querySelectorAll('.edges path.flow').length,
+    }))
+    if (r.rows !== 4 || r.leaves !== 20 || !r.kpi.startsWith('21') || r.edges < 15 || r.flow < 4) throw new Error(JSON.stringify(r))
+    return r
+  })
+
+  await check('筛选「离线」：只剩 2 个离线终端与 2 个频段行', async () => {
+    await page.evaluate(() => document.querySelector('#filters .chip[data-filter="offline"]').click())
+    const r = await page.evaluate(() => ({
+      leaves: document.querySelectorAll('.leaf').length,
+      off: document.querySelectorAll('.leaf.off').length,
+      rows: document.querySelectorAll('.frow').length,
+    }))
+    if (r.leaves !== 2 || r.off !== 2 || r.rows !== 2) throw new Error(JSON.stringify(r))
+    return r
+  })
+
+  await check('筛选「有线」：3 个有线终端 + 保留副路由行，连线无悬空', async () => {
+    await page.evaluate(() => document.querySelector('#filters .chip[data-filter="wired"]').click())
+    const r = await page.evaluate(() => {
+      const ids = new Set(Array.from(document.querySelectorAll('[data-sel]')).map((e) => e.getAttribute('data-sel')))
+      const paths = Array.from(document.querySelectorAll('.edges path'))
+      return {
+        leaves: document.querySelectorAll('.leaf').length,
+        rows: Array.from(document.querySelectorAll('.frow')).map((x) => x.getAttribute('data-row')),
+        dangling: paths.filter((p) => !ids.has(p.getAttribute('data-from')) || !ids.has(p.getAttribute('data-to'))).length,
+      }
+    })
+    if (r.leaves !== 3 || r.rows.indexOf('wired') < 0 || r.rows.indexOf('mesh:node-1') < 0 || r.dangling !== 0) throw new Error(JSON.stringify(r))
+    return r
+  })
+
+  await check('搜索 iphone：淡化 19 个终端、命中 1 个，清空恢复', async () => {
+    await page.evaluate(() => document.querySelector('#filters .chip[data-filter="all"]').click())
+    await page.type('#searchInput', 'iphone')
+    await sleep(320)
+    const r = await page.evaluate(() => ({ dim: document.querySelectorAll('.leaf.dim').length, total: document.querySelectorAll('.leaf').length }))
+    await page.click('#searchClear')
+    await sleep(280)
+    const after = await page.evaluate(() => document.querySelectorAll('.leaf.dim').length)
+    if (r.dim !== r.total - 1 || after !== 0) throw new Error(JSON.stringify({ r, after }))
+    return r
+  })
+
+  await check('抽屉弹簧入场：约 40ms 时仍在途中 → 约 0.45s 后落位（sheet 0.8 / 0.3s）', async () => {
+    await page.click('.leaf[data-mac="a8:9c:ed:10:02:11"]')
+    await sleep(40)
+    const early = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, tf: getComputedStyle(document.getElementById('drawer')).transform }))
+    const e = txy(early.tf)
+    await sleep(750)
+    const late = await page.evaluate(() => ({
+      hidden: document.getElementById('drawer').hidden,
+      tf: getComputedStyle(document.getElementById('drawer')).transform,
+      title: document.querySelector('#drawer .dtitle b').textContent,
+      sel: document.querySelectorAll('.leaf.sel').length,
+      hl: document.querySelectorAll('.edges path.hl').length,
+      focus: document.activeElement && document.activeElement.getAttribute('aria-label'),
+    }))
+    const l = txy(late.tf)
+    if (early.hidden || e.x < 60) throw new Error('入场未从右侧滑入: ' + JSON.stringify({ early, e }))
+    if (late.hidden || Math.abs(l.x) > 1.5 || late.title !== '飞牛FnOS' || late.sel !== 1 || late.hl < 2) throw new Error(JSON.stringify({ late, l }))
+    if (late.focus !== '关闭详情') throw new Error('打开后焦点未落到关闭按钮: ' + late.focus)
+    return { earlyX: Math.round(e.x), lateX: Math.round(l.x), focus: late.focus }
+  })
+
+  await check('Esc 关闭：弹簧退出后隐藏并归还焦点', async () => {
+    await page.keyboard.press('Escape')
+    await sleep(100)
+    const mid = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, tf: getComputedStyle(document.getElementById('drawer')).transform }))
+    await sleep(800)
+    const end = await page.evaluate(() => ({
+      hidden: document.getElementById('drawer').hidden,
+      sel: document.querySelectorAll('.leaf.sel').length,
+      focusIsLeaf: (document.activeElement && document.activeElement.classList.contains('leaf')) || false,
+    }))
+    if (mid.hidden) throw new Error('关闭过快（没有退出动画）')
+    if (!(txy(mid.tf).x > 5)) throw new Error('退出动画未开始向右滑动: ' + mid.tf)
+    if (!end.hidden || end.sel !== 0) throw new Error(JSON.stringify(end))
+    return { midX: Math.round(txy(mid.tf).x), end }
+  })
+
+  await check('点击主路由 / 副路由 / 频段 / 有线 / 出口节点均可打开对应抽屉', async () => {
+    const out = {}
+    const sels = ['.node.root', '.node.access[data-sel="mesh:node-1"]', '.node.access[data-sel="band:5G"]', '.node.access[data-sel="wired"]', '.node.wan']
+    for (const sel of sels) {
+      await page.evaluate((s) => document.querySelector(s).click(), sel)
+      await sleep(650)
+      out[sel] = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, title: document.querySelector('#drawer .dtitle b').textContent }))
+      if (out[sel].hidden) throw new Error('drawer not open for ' + sel)
+      await page.keyboard.press('Escape')
+      await sleep(650)
+    }
+    return out
+  })
+
+  await check('抽屉头部向右拖拽：1:1 跟手，超过阈值后携带速度关闭', async () => {
+    await page.click('.leaf[data-mac="cc:08:e0:e0:0f:ee"]')
+    await sleep(700)
+    const hb = await page.evaluate(() => { const r = document.querySelector('#drawer .drawer-head').getBoundingClientRect(); return { x: r.left, y: r.top + r.height / 2 } })
+    await page.mouse.move(hb.x + 40, hb.y)
+    await page.mouse.down()
+    await page.mouse.move(hb.x + 120, hb.y, { steps: 5 })
+    const dragX = await page.evaluate(() => {
+      const m = /matrix\(([^)]+)\)/.exec(getComputedStyle(document.getElementById('drawer')).transform)
+      return m ? Number(m[1].split(',')[4]) : 0
+    })
+    await page.mouse.move(hb.x + 210, hb.y, { steps: 4 })
+    await page.mouse.up()
+    await sleep(850)
+    const end = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, sel: document.querySelectorAll('.leaf.sel').length }))
+    if (Math.abs(dragX - 80) > 14) throw new Error('拖拽未 1:1 跟手: dx=' + dragX)
+    if (!end.hidden || end.sel !== 0) throw new Error(JSON.stringify(end))
+    return { dragX: Math.round(dragX), end }
+  })
+
+  await check('小幅拖拽未过阈值 → 弹簧回弹复位（不关闭）', async () => {
+    await page.click('.leaf[data-mac="cc:08:e0:e0:0f:ee"]')
+    await sleep(700)
+    const hb = await page.evaluate(() => { const r = document.querySelector('#drawer .drawer-head').getBoundingClientRect(); return { x: r.left, y: r.top + r.height / 2 } })
+    await page.mouse.move(hb.x + 40, hb.y)
+    await page.mouse.down()
+    await page.mouse.move(hb.x + 75, hb.y, { steps: 8 })
+    await sleep(100)                         // 停顿后松手 → 速度≈0
+    await page.mouse.up()
+    await sleep(800)
+    const end = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, tf: getComputedStyle(document.getElementById('drawer')).transform, sel: document.querySelectorAll('.leaf.sel').length }))
+    if (end.hidden || end.sel !== 1 || Math.abs(txy(end.tf).x) > 1.5) throw new Error(JSON.stringify(end))
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    return { settledX: Math.round(txy(end.tf).x) }
+  })
+
+  await check('缩放按钮走弹簧（可观察到中间值，最终 132%）', async () => {
+    await page.click('#zoomIn')
+    await sleep(70)
+    const mid = await page.evaluate(() => document.getElementById('zoomPct').textContent)
+    await sleep(800)
+    await page.click('#zoomIn')
+    await sleep(800)
+    const z = await page.evaluate(() => document.getElementById('zoomPct').textContent)
+    if (!(parseInt(mid, 10) > 100 && parseInt(mid, 10) < 132)) throw new Error('缩放未见弹簧中间态: ' + mid)
+    if (z !== '132%') throw new Error('最终缩放异常: ' + z)
+    return { mid, z }
+  })
+
+  await check('画布动量投射：快速甩动松手后继续滑行并在边界内落位', async () => {
+    const box = await page.evaluate(() => { const r = document.getElementById('stage').getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height } })
+    const read = () => page.evaluate(() => {
+      const m = /translate3d\(([-\d.]+)px,\s*([-\d.]+)px/.exec(document.getElementById('scene').style.transform) || []
+      return { x: Number(m[1] || 0), y: Number(m[2] || 0) }
+    })
+    const pt = await emptyPoint(page)
+    if (!pt) throw new Error('找不到空白画布点')
+    await page.mouse.move(pt.x, pt.y)
+    await page.mouse.down()
+    await page.mouse.move(pt.x - 100, pt.y, { steps: 4 })
+    await page.mouse.up()
+    const atRelease = await read()
+    await sleep(140)
+    const after = await read()
+    await sleep(950)
+    const settled = await read()
+    if (!(after.x < atRelease.x - 3)) throw new Error('松手后未继续滑行（无动量）: ' + JSON.stringify({ atRelease, after }))
+    if (settled.x < -420 || settled.x > 0.6) throw new Error('落位越界: ' + JSON.stringify(settled))
+    return { atRelease, after, settled }
+  })
+
+  await check('橡胶边界：放大态向边界外拖拽被阻尼，松手回弹归位；重置视图回 100%', async () => {
+    const box = await page.evaluate(() => { const r = document.getElementById('stage').getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height } })
+    const read = () => page.evaluate(() => {
+      const m = /translate3d\(([-\d.]+)px,\s*([-\d.]+)px/.exec(document.getElementById('scene').style.transform) || []
+      return { x: Number(m[1] || 0), y: Number(m[2] || 0) }
+    })
+    await page.click('#zoomFit')
+    await sleep(850)
+    await page.click('#zoomIn')
+    await sleep(800)
+    const pt = await emptyPoint(page)
+    if (!pt) throw new Error('找不到空白画布点')
+    await page.mouse.move(pt.x, pt.y)
+    await page.mouse.down()
+    await page.mouse.move(pt.x + 100, pt.y, { steps: 6 })
+    await sleep(120)
+    const mid = await read()
+    await sleep(90)
+    await page.mouse.up()
+    await sleep(950)
+    const back = await read()
+    await page.click('#zoomFit')
+    await sleep(900)
+    const fit = await page.evaluate(() => ({ pct: document.getElementById('zoomPct').textContent, tf: document.getElementById('scene').style.transform }))
+    if (!(mid.x > 4 && mid.x < 65)) throw new Error('越界拖拽未呈现橡胶阻尼: ' + JSON.stringify(mid))
+    if (Math.abs(back.x) > 1) throw new Error('松手未回弹归位: ' + JSON.stringify(back))
+    const norm = String(fit.tf).replace(/\s+/g, '')
+    if (fit.pct !== '100%' || !/scale\(1(\.0+)?\)/.test(norm) || !/^translate3d\(0(\.0+)?px,0(\.0+)?px/.test(norm)) throw new Error('重置视图异常: ' + JSON.stringify(fit))
+    return { mid, back, fit }
+  })
+
+  await check('图例气泡：点击打开，点击外部关闭', async () => {
+    await page.click('#btnLegend')
+    const open = await page.evaluate(() => !document.getElementById('legendPop').hidden)
+    await page.mouse.click(700, 40)
+    const closed = await page.evaluate(() => document.getElementById('legendPop').hidden)
+    if (!open || !closed) throw new Error(JSON.stringify({ open, closed }))
+    return true
+  })
+
+  await check('列表视图：21 行、点击行打开抽屉、切回拓扑', async () => {
+    await page.click('#viewSeg button[data-view="list"]')
+    await sleep(280)
+    const r = await page.evaluate(() => ({
+      rows: document.querySelectorAll('.lrow').length,
+      stageHidden: document.getElementById('stage').hidden,
+      zoomerHidden: getComputedStyle(document.getElementById('zoomer')).display === 'none',
+    }))
+    if (r.rows !== 21 || !r.stageHidden || !r.zoomerHidden) throw new Error(JSON.stringify(r))
+    await page.click('.lrow')
+    await sleep(750)
+    const d = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, title: document.querySelector('#drawer .dtitle b').textContent }))
+    if (d.hidden || !d.title) throw new Error(JSON.stringify(d))
+    await page.keyboard.press('Escape')
+    await sleep(700)
+    await page.click('#viewSeg button[data-view="topo"]')
+    await sleep(450)
+    const back = await page.evaluate(() => ({ leaves: document.querySelectorAll('.leaf').length, edges: document.querySelectorAll('.edges path').length }))
+    if (back.leaves !== 20 || back.edges < 15) throw new Error(JSON.stringify(back))
+    return { r, d, back }
+  })
+
+  await check('自动刷新：5 秒轮询后仍保持选中态与抽屉（不重播入场动画）', async () => {
+    await page.click('.leaf[data-mac="cc:08:e0:e0:0f:ee"]')
+    await sleep(750)
+    await sleep(5600)
+    const r = await page.evaluate(() => ({
+      sel: document.querySelectorAll('.leaf.sel').length,
+      title: document.querySelector('#drawer .dtitle b').textContent,
+      hidden: document.getElementById('drawer').hidden,
+      tf: getComputedStyle(document.getElementById('drawer')).transform,
+      upd: document.getElementById('heroUpd').textContent,
+    }))
+    if (r.sel !== 1 || r.title !== 'iPhone 17 Pro' || r.hidden || Math.abs(txy(r.tf).x) > 1.5) throw new Error(JSON.stringify(r))
+    return { title: r.title, upd: r.upd }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
+/* ============================ 窄屏：底部弹层 + 下拉关闭 ============================ */
+{
+  const page = await newPage(390, 844, { mobile: true })
+  const { list, check } = checker()
+
+  await check('窄屏：点击终端 → 底部弹层从下方滑入 + 遮罩 + 抓手', async () => {
+    await page.evaluate(() => document.querySelector('.leaf[data-mac="a8:9c:ed:10:02:11"]').click())
+    await sleep(40)
+    const early = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, tf: getComputedStyle(document.getElementById('drawer')).transform, scrim: !document.getElementById('scrim').hidden }))
+    await sleep(800)
+    const late = await page.evaluate(() => {
+      const dr = document.getElementById('drawer'), r = dr.getBoundingClientRect()
+      return { hidden: dr.hidden, tf: getComputedStyle(dr).transform, bottom: Math.round(window.innerHeight - r.bottom), grab: getComputedStyle(document.querySelector('.grabber')).display, scrimOn: document.getElementById('scrim').classList.contains('on') }
+    })
+    if (early.hidden || txy(early.tf).y < 50) throw new Error('未从底部滑入: ' + JSON.stringify({ early, y: txy(early.tf).y }))
+    if (late.hidden || Math.abs(txy(late.tf).y) > 1.5 || !late.scrimOn || late.grab === 'none') throw new Error(JSON.stringify(late))
+    if (late.bottom < 4 || late.bottom > 14) throw new Error('弹层未贴底: ' + late.bottom)
+    return { earlyY: Math.round(txy(early.tf).y), lateY: Math.round(txy(late.tf).y), bottom: late.bottom, grab: late.grab }
+  })
+
+  await check('窄屏：从抓手区域下拉超过阈值 → 动量关闭并收起遮罩', async () => {
+    const g = await page.evaluate(() => { const r = document.getElementById('drawer').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + 24 } })
+    await page.mouse.move(g.x, g.y)
+    await page.mouse.down()
+    await page.mouse.move(g.x, g.y + 70, { steps: 5 })
+    await page.mouse.move(g.x, g.y + 175, { steps: 4 })
+    await page.mouse.up()
+    await sleep(900)
+    const end = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, scrimHidden: document.getElementById('scrim').hidden, sel: document.querySelectorAll('.leaf.sel').length }))
+    if (!end.hidden || !end.scrimHidden || end.sel !== 0) throw new Error(JSON.stringify(end))
+    return end
+  })
+
+  await check('窄屏：点遮罩关闭弹层', async () => {
+    await page.evaluate(() => document.querySelector('.leaf[data-mac="a8:9c:ed:10:02:11"]').click())
+    await sleep(800)
+    await page.evaluate(() => document.getElementById('scrim').click())
+    await sleep(850)
+    const end = await page.evaluate(() => ({ hidden: document.getElementById('drawer').hidden, sel: document.querySelectorAll('.leaf.sel').length }))
+    if (!end.hidden || end.sel !== 0) throw new Error(JSON.stringify(end))
+    return end
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
+/* ============================ 减弱动效 ============================ */
+{
+  const page = await newPage(1200, 1000, { reducedMotion: true })
+  const { list, check } = checker()
+
+  await check('prefers-reduced-motion：抽屉直显（无滑动）、流量虚线改静止实线', async () => {
+    const flowAnim = await page.evaluate(() => getComputedStyle(document.querySelector('.edges path.flow')).animationName)
+    await page.evaluate(() => document.querySelector('.leaf[data-mac="a8:9c:ed:10:02:11"]').click())
+    await sleep(60)
+    const r = await page.evaluate(() => ({
+      hidden: document.getElementById('drawer').hidden,
+      tf: getComputedStyle(document.getElementById('drawer')).transform,
+      op: getComputedStyle(document.getElementById('drawer')).opacity,
+    }))
+    if (flowAnim !== 'none') throw new Error('flow 动画未停用: ' + flowAnim)
+    if (r.hidden || Math.abs(txy(r.tf).x) > 1 || r.op !== '1') throw new Error(JSON.stringify(r))
+    await page.evaluate(() => document.querySelector('#drawer .drawer-head .iconbtn').click())
+    await sleep(60)
+    const closed = await page.evaluate(() => document.getElementById('drawer').hidden)
+    if (!closed) throw new Error('减弱动效下关闭未立即生效')
+    return { flowAnim, closed }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
+let failed = 0
+for (const r of results) {
+  console.log((r.ok ? 'PASS' : 'FAIL') + '  ' + r.name + (r.ok ? '' : '  => ' + r.detail))
+  if (!r.ok) failed++
+}
+if (errors.length) { console.log('PAGE ERRORS:', errors); failed++ }
+await browser.close()
+console.log(failed ? ('FAILED: ' + failed + ' / ' + results.length) : ('ALL PASS (' + results.length + ')'))
+process.exit(failed ? 1 : 0)

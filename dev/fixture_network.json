@@ -1,0 +1,106 @@
+{
+ "ok": true,
+ "network": {
+  "model": "巡天 BE5100",
+  "lan_ip": "192.168.5.1",
+  "lan_bridge": "br-lan",
+  "lan_cidr": "192.168.5.1/24",
+  "wan_iface": "ppp0",
+  "dns_port": 1054,
+  "host_vendor": "zte",
+  "hw_tier": "pro",
+  "ports": [
+   {
+    "name": "eth0",
+    "max_speed_mbps": 2500,
+    "role": "wan",
+    "link_up": true,
+    "port_summary": "W-2.5-WAN"
+   },
+   {
+    "name": "eth1",
+    "max_speed_mbps": 1000,
+    "role": "lan",
+    "link_up": true,
+    "port_summary": "E-1-LAN1"
+   },
+   {
+    "name": "eth2",
+    "max_speed_mbps": 1000,
+    "role": "lan",
+    "link_up": true,
+    "port_summary": "E-2-LAN2"
+   },
+   {
+    "name": "eth3",
+    "max_speed_mbps": 1000,
+    "role": "lan",
+    "link_up": true,
+    "port_summary": "E-3-LAN3"
+   },
+   {
+    "name": "eth4",
+    "max_speed_mbps": 1000,
+    "role": "lan",
+    "link_up": true,
+    "port_summary": "E-4-LAN4"
+   },
+   {
+    "name": "eth5",
+    "max_speed_mbps": 1000,
+    "role": "lan",
+    "link_up": false,
+    "port_summary": "E-5-LAN5"
+   }
+  ],
+  "radios": [
+   {
+    "iface": "wlan0",
+    "band": "2.4G",
+    "channel": 6,
+    "width_mhz": 40,
+    "tx_power_dbm": 20,
+    "client_count": 6
+   },
+   {
+    "iface": "wlan1",
+    "band": "5G",
+    "channel": 149,
+    "width_mhz": 80,
+    "tx_power_dbm": 23,
+    "client_count": 6
+   }
+  ],
+  "usb_present": false,
+  "usb_connected": 0,
+  "usb_bound": false,
+  "mesh": {
+   "enabled": true,
+   "role": "master",
+   "online_count": 1,
+   "total_count": 1,
+   "main_clients": 16,
+   "nodes": [
+    {
+     "id": "node-1",
+     "name": "晴天AX3000",
+     "stock_name": "ZXSLC SR6105",
+     "model": "ZXSLC SR6105",
+     "mac": "3c:cd:5d:aa:00:01",
+     "ip": "192.168.5.19",
+     "online": true,
+     "backhaul": "wired",
+     "interface": "eth1",
+     "port_label": "LAN1",
+     "link_mbps": 1000,
+     "client_count": 3,
+     "uptime_seconds": 284200,
+     "parent_name": "巡天 BE5100",
+     "parent_mac": "3c:cd:5d:aa:00:00",
+     "hops": 1
+    }
+   ],
+   "updated_at": "2027-01-01T10:05:00+08:00"
+  }
+ }
+}
