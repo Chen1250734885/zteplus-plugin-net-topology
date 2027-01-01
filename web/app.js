@@ -74,7 +74,8 @@
    * - auto ：按 SI 动态换单位，与宿主旧版 speed() 行为一致
    * 偏好存 localStorage（键名与宿主一致 zteplus-speed-unit），宿主改动时自动跟随。
    * ============================================================ */
-  var SPEED_UNIT_KEY = 'zteplus-speed-unit';
+  // 独立键名：插件有自己的单位偏好，不跟随宿主流量页的设置（避免在宿主切 MB/s 时插件被动变化）
+  var SPEED_UNIT_KEY = 'rpkg:net-topology:speed-unit';
   var SPEED_UNITS = [
     { value: 'mbps', label: 'Mbps' },
     { value: 'mbs', label: 'MB/s' },
@@ -2175,7 +2176,7 @@
       renderAll();
     });
   }
-  // 宿主在另一标签页改了同一个偏好（localStorage 键与宿主一致）时跟随重绘
+  // 跨标签页同步同一偏好（键为插件专属，不会与宿主流量页互相影响）
   window.addEventListener('storage', function (e) {
     if (e.key !== SPEED_UNIT_KEY && e.key !== null) return;
     var next = readSpeedUnit();
