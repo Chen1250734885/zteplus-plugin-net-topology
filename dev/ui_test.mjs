@@ -179,7 +179,7 @@ function txy(str) {
   })
 
   await check('网速单位：默认 Mbps、可切 MB/s 与自动，选择写入 localStorage', async () => {
-    await page.evaluate(() => { try { localStorage.removeItem('zteplus-speed-unit') } catch (e) {} })
+    await page.evaluate(() => { try { localStorage.removeItem('rpkg:net-topology:speed-unit') } catch (e) {} })
     await page.reload({ waitUntil: 'networkidle0' })
     await sleep(700)
     const sel = await page.$('#unitSel')
@@ -190,9 +190,9 @@ function txy(str) {
     await sleep(400)
     const mbsText = await page.evaluate(() => [...document.querySelectorAll('.kpi')].pop().querySelector('.v').textContent)
     if (!/MB\/s/.test(mbsText)) throw new Error('MB/s 未生效: ' + mbsText)
-    const stored = await page.evaluate(() => localStorage.getItem('zteplus-speed-unit'))
+    const stored = await page.evaluate(() => localStorage.getItem('rpkg:net-topology:speed-unit'))
     if (stored !== 'mbs') throw new Error('未写入偏好: ' + stored)
-    await page.evaluate(() => { try { localStorage.removeItem('zteplus-speed-unit') } catch (e) {} })
+    await page.evaluate(() => { try { localStorage.removeItem('rpkg:net-topology:speed-unit') } catch (e) {} })
     await page.reload({ waitUntil: 'networkidle0' })
     await sleep(700)
     return { opts, mbsText: mbsText.replace(/\s+/g, ' ').trim(), stored }
