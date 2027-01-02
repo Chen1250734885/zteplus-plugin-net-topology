@@ -719,6 +719,59 @@ function txy(str) {
   await page.close()
 }
 
+/* ============================ 窄屏：触摸在拓扑区可滚动（touch-action 回归） ============================ */
+{
+  const page = await newPage(390, 844, { mobile: true, hasTouch: true })
+  const { list, check } = checker()
+  const client = await page.createCDPSession()
+  async function touchSwipe(x, y0, y1, steps = 16) {
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y0, id: 1 }] })
+    for (let i = 1; i <= steps; i++) {
+      const y = y0 + (y1 - y0) * i / steps
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] })
+      await sleep(16)
+    }
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await sleep(500)
+  }
+
+  await check('窄屏：拓扑区（.stage）不再是 touch-action:none，手指在该区域可滚动整页', async () => {
+    const ta = await page.evaluate(() => getComputedStyle(document.getElementById('stage')).touchAction)
+    if (ta === 'none') throw new Error('窄屏 .stage 仍是 touch-action:none（会吞掉整页滚动）: ' + ta)
+    await page.evaluate(() => window.scrollTo(0, 0))
+    const stageTop = await page.evaluate(() => Math.round(document.getElementById('stage').getBoundingClientRect().top + scrollY))
+    // 手指从拓扑区往上滑（页面应向下滚动）
+    await touchSwipe(200, 760, 240)
+    const after = await page.evaluate(() => Math.round(window.scrollY))
+    if (after < 200) throw new Error('在拓扑区滑动未滚动页面: scrollY=' + after + ' stageTop=' + stageTop)
+    return { touchAction: ta, scrollY: after }
+  })
+
+  await check('窄屏：一路下滑可到达底部卡片（物理端口）且能回退；5s 轮询不重置滚动位置', async () => {
+    const maxY = await page.evaluate(() => document.documentElement.scrollHeight - innerHeight)
+    // 滑到底部
+    for (let i = 0; i < 12; i++) {
+      const y0 = await page.evaluate(() => Math.round(window.scrollY))
+      if (y0 >= maxY - 2) break
+      await touchSwipe(200, 780, 260)
+    }
+    const bottom = await page.evaluate(() => Math.round(window.scrollY))
+    if (bottom < maxY - 60) throw new Error('无法下滑到页面底部: scrollY=' + bottom + ' max=' + maxY)
+    // 观察一次 5 秒轮询后位置保持不变
+    await sleep(1200)
+    const keep = await page.evaluate(() => Math.round(window.scrollY))
+    if (Math.abs(keep - bottom) > 4) throw new Error('轮询刷新后滚动位置被改动: ' + bottom + ' → ' + keep)
+    // 往下拉（手指从下往上相反方向）应能回退
+    await touchSwipe(200, 300, 780)
+    const back = await page.evaluate(() => Math.round(window.scrollY))
+    if (back >= bottom - 40) throw new Error('底部无法回退滚动: ' + bottom + ' → ' + back)
+    return { maxY, bottom, keep, back }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
 /* ============================ 减弱动效 ============================ */
 {
   const page = await newPage(1200, 1000, { reducedMotion: true })

@@ -358,9 +358,13 @@ button.irow:hover { background: var(--inset); }
 @media (max-width: 720px) {
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .zoomer { display: none; }
-  .stage { height: auto !important; overflow: visible; cursor: default; background-image: none; }
-  .stage.panning { cursor: default; }
-  .scene { position: static; width: auto; transform: none !important; padding: 12px 10px 10px; }
+  .stage { height: auto !important; overflow: visible; cursor: default; background-image: none;
+    /* 窄屏是纵向文档流（不提供画布拖拽/缩放），必须收回画布态的 touch-action:none，
+       否则落在拓扑区域的手指滑动会被浏览器判定为「无手势」，整页滚不动（手机端表现为页面卡住）。 */
+    touch-action: pan-y; }
+  .scene { position: static; width: auto; transform: none !important; padding: 12px 10px 10px;
+    /* 窄屏没有画布平移/缩放，不需要常驻合成层，避免滚动时无谓的重栅格化 */
+    will-change: auto; }
   .edges { display: none; }
   .stage-hint { display: none; }
   .flow { flex-direction: column; align-items: stretch; gap: 10px; }
