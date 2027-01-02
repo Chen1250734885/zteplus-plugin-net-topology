@@ -1,0 +1,11 @@
+lua51 runtime OK
+devices: 21 online=19 offline=2
+changes (r3): [{"mac": "50:ec:50:40:15:5e", "t": 1767232960, "name": "智能门铃", "type": "offline"}, {"mac": "f0:c8:8b:d0:0e:dd", "t": 1767232620, "name": "米家台灯2", "type": "offline"}]
+summaries: ["终端 21 台（在线 21） · 副路由 1/1 在线", "终端 21 台（在线 20） · 副路由 1/1 在线", "终端 21 台（在线 19） · 副路由 1/1 在线", "终端 21 台（在线 18） · 副路由 1/1 在线"]
+event path changes: [{"mac": "cc:08:e0:e0:0f:ee", "t": 1767232960, "name": "iPhone 17 Pro", "type": "offline"}, {"mac": "50:ec:50:40:15:5e", "t": 1767232960, "name": "智能门铃", "type": "offline"}, {"mac": "f0:c8:8b:d0:0e:dd", "t": 1767232620, "name": "米家台灯2", "type": "offline"}]
+traffic: {"wan": {"updated_at": "2027-01-01T10:05:02+08:00", "daily_tx_bytes": 120000000, "upload_download_ratio": 0.083, "conntrack_entries": 486, "rx_bps": 24000000, "daily_rx_bytes": 1450000000, "tx_bps": 3
+device_traffic today: 2, week: 2
+sse frames: []
+host_network calls: 7, traffic calls: 6, dev traffic calls: 12, timers: [5000]
+compat fallback: sse=False events=False changes=['offline']
+topology.json bytes: 18645

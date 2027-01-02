@@ -113,6 +113,20 @@
     if (m >= 1000) return trimNum(m / 1000) + ' Gbps';
     return Math.round(m) + ' Mbps';
   }
+  // 字节量（流量账本）与宿主 web/src/model.ts 的 bytes() 同口径：1024 进制，B/KiB/MiB/GiB/TiB
+  function fmtBytes(v) {
+    v = Number(v) || 0;
+    if (v < 1024) return Math.max(0, Math.round(v)) + ' B';
+    var power = Math.min(4, Math.floor(Math.log(v) / Math.log(1024)));
+    var n = v / Math.pow(1024, power);
+    return n.toFixed(power >= 2 ? 2 : 1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][power];
+  }
+  // 与宿主 web/src/dualwan.ts wanUploadRatio 同口径：上传 / 下载；rx=0 且 tx>0 为 ∞
+  function fmtRatio(rxBytes, txBytes) {
+    var rx = Math.max(0, Number(rxBytes) || 0), tx = Math.max(0, Number(txBytes) || 0);
+    if (rx <= 0) return tx > 0 ? '∞' : '—';
+    return Math.round(tx / rx * 100) + '%';
+  }
   function fmtDur(sec) {
     sec = Number(sec) || 0;
     if (sec <= 0) return '';
@@ -519,9 +533,26 @@
 
     var wanInfo = inferWAN();
 
+    /* ---------- 出口速率与终端流量（zte.host.traffic / traffic_devices，可选能力） ---------- */
+    var traffic = (data && typeof data.traffic === 'object' && data.traffic) || {};
+    var devTraffic = (data && typeof data.device_traffic === 'object' && data.device_traffic) || {};
+    var todayMap = (devTraffic.today && typeof devTraffic.today === 'object') ? devTraffic.today : {};
+    var weekMap = (devTraffic.week && typeof devTraffic.week === 'object') ? devTraffic.week : {};
+    function memTraffic(mac) {
+      var k = String(mac || '').toLowerCase();
+      var t = todayMap[k], w = weekMap[k];
+      if (!t && !w) return null;
+      return { today: t || null, week: w || null };
+    }
+    var realtime = (data && typeof data.realtime === 'object' && data.realtime) || {};
+    var wanTraffic = (traffic.wan && typeof traffic.wan === 'object') ? traffic.wan : null;
+
     return {
       net: net, ports: ports, radios: radios, mesh: mesh, meshNodes: meshNodes, devices: all, leaves: leaves, rows: rows, byMac: byMac,
       meshByRef: meshByRef, wan: wanInfo,
+      traffic: traffic, wanTraffic: wanTraffic,
+      deviceTraffic: devTraffic, memTraffic: memTraffic,
+      realtime: realtime,
       stats: {
         total: all.length, online: onlineCount, offline: all.length - onlineCount,
         wired: wiredCount, wifi: wifiCount, meshWired: meshWired, bandCount: bandCount,
@@ -543,7 +574,9 @@
     narrow: false,
     drawerOpen: false, drawerP: 1, drawerO: .35, drawerKick: null, lastFocus: null,
     gesture: 0, pendingRender: false,
-    speedUnit: 'mbps'
+    speedUnit: 'mbps',
+    // 实时链路（SSE）：connected / fallback（底座不支持或不支持 SSE 时退回 5s 轮询）
+    sse: 'off', sseSrc: null, sseRetryAt: 0, liveMode: 'poll'
   };
   // 手势进行中（拖拽画布 / 拖拽抽屉）暂停重建画布与抽屉 DOM：
   // 否则 5 秒自动刷新会把 pointerdown 命中的节点移出文档，浏览器随即派发 pointercancel 打断手势。
@@ -844,13 +877,15 @@
     }
 
     var rx = bpsParts(s.rxSum), tx = bpsParts(s.txSum);
+    var rateNote = '各终端速率合计';
+    if (m.wanTraffic) rateNote = '各终端速率合计 · 出口另计';
     var rateTile = h('div', { class: 'kpi' },
       h('div', { class: 'k' }, icon('activity'), '终端实时速率'),
       h('div', { class: 'v col' },
         h('span', { class: 'dn' }, '↓ ' + rx[0], rx[1] ? h('small', { text: rx[1] }) : null),
         h('span', { class: 'up' }, '↑ ' + tx[0], tx[1] ? h('small', { text: tx[1] }) : null)
       ),
-      h('div', { class: 'd', text: '各终端速率合计' })
+      h('div', { class: 'd', text: rateNote })
     );
 
     tiles.forEach(function (t) {
@@ -1003,11 +1038,19 @@
     if (!$('#stage').hidden) $('#stageHint').hidden = isNarrow();
 
     var net = m.net;
+    var wt = m.wanTraffic;
     flow.appendChild(h('button', {
       type: 'button', class: 'node wan', 'data-sel': 'wan', title: '查看 WAN 出口信息', onClick: function () { select('wan'); }
     },
       h('span', { class: 'glyph' }, icon('globe')),
-      h('span', { class: 'nt' }, h('b', { text: '互联网' }), h('small', { text: (m.wan && m.wan.sub) || '未识别 WAN 接口' }))
+      h('span', { class: 'nt' },
+        h('b', { text: '互联网' }),
+        h('small', { text: (m.wan && m.wan.sub) || '未识别 WAN 接口' }),
+        wt ? h('span', { class: 'wrate' },
+          h('span', { class: 'dn', text: '↓ ' + fmtSpeed(wt.rx_bps, state.speedUnit) }),
+          h('span', { class: 'up', text: '↑ ' + fmtSpeed(wt.tx_bps, state.speedUnit) })
+        ) : null
+      )
     ));
 
     var main = h('div', { class: 'flow-main' });
@@ -1487,6 +1530,19 @@
     connFacts.push(['速率来源', rateSourceLabel(d.rate_source)]);
     body.appendChild(dsec('接入与身份', 'network', facts(connFacts)));
 
+    // 终端流量账本（zte.host.traffic_devices）：今日 / 近 7 天；底座未提供该终端条目时整段不出现
+    var mt = m.memTraffic ? m.memTraffic(d.mac) : null;
+    if (mt && ((mt.today && mt.today.total != null) || (mt.week && mt.week.total != null))) {
+      var tf = [];
+      if (mt.today) tf.push(['今日下载', fmtBytes(mt.today.rx)], ['今日上传', fmtBytes(mt.today.tx)]);
+      if (mt.week) tf.push(['近 7 天合计', fmtBytes(mt.week.total)]);
+      var range = m.deviceTraffic && m.deviceTraffic.week_since && m.deviceTraffic.week_until
+        ? m.deviceTraffic.week_since + ' 至 ' + m.deviceTraffic.week_until : '';
+      var tsec = dsec('流量 · 今日 / 7 天', 'activity', facts(tf));
+      if (range) tsec.appendChild(h('div', { class: 'dnote', text: '统计区间 ' + range + '（宿主流量账本，1024 进制）。' }));
+      body.appendChild(tsec);
+    }
+
     var metaFacts = [];
     if (d.hostname && d.hostname !== devName(d)) metaFacts.push(['主机名', d.hostname]);
     if (d.vendor) metaFacts.push(['厂商', d.vendor]);
@@ -1627,6 +1683,21 @@
     if (net.host_vendor) f.push(['主机厂商', net.host_vendor]);
     body.appendChild(dsec('出口信息', 'globe', facts(f)));
 
+    // 出口流量与速率（zte.host.traffic → /v1/traffic/summary）；底座未提供时整段不出现
+    var wt = m.wanTraffic;
+    if (wt) {
+      body.appendChild(h('div', { class: 'spd' },
+        h('div', { class: 'sp dn' }, h('span', null, icon('arrow-down'), '实时下载'), h('b', null, fmtSpeed(wt.rx_bps, state.speedUnit))),
+        h('div', { class: 'sp up' }, h('span', null, icon('arrow-up'), '实时上传'), h('b', null, fmtSpeed(wt.tx_bps, state.speedUnit)))
+      ));
+      body.appendChild(dsec('今日流量', 'globe', facts([
+        ['今日下载', fmtBytes(wt.daily_rx_bytes)],
+        ['今日上传', fmtBytes(wt.daily_tx_bytes)],
+        ['上下行比', fmtRatio(wt.daily_rx_bytes, wt.daily_tx_bytes)],
+        wt.conntrack_entries ? ['连接跟踪', wt.conntrack_entries + ' 条'] : null
+      ])));
+    }
+
     if (wp) {
       var rows = [[wp.port_summary || wp.name, (wp.link_up ? '已连接' : '未连接') + ' · ' + fmtLinkMbps(wp.max_speed_mbps) + (wan.device ? ' · ' + devName(wan.device) : '')]];
       var sec = dsec('WAN 物理端口', 'ethernet-port', facts(rows));
@@ -1670,10 +1741,7 @@
     }
 
     if (wan.hint) body.appendChild(h('div', { class: 'dnote', text: wan.hint }));
-    var foot = (wan.iface || wan.trusted)
-      ? '物理端口由宿主端口角色 role=wan 确定（宿主按 dataplane.wan_port / LAN 网桥成员关系 / 原厂 wan_lport 判定）；丝印来自原厂 DeviceSummary，仅用于说明端口位置。'
-      : '';
-    body.appendChild(h('div', { class: 'dnote', text: foot + '仅展示宿主 host_api 提供的只读信息；宽带账号、拨号凭据与公网 IP 不在本插件的读取范围。' }));
+    body.appendChild(h('div', { class: 'dnote', text: '仅展示宿主 host_api 提供的只读信息，不修改路由器配置；宽带账号、拨号凭据与公网 IP 不在读取范围。' }));
   }
 
   function deviceForPort(port, m) {
@@ -2005,7 +2073,8 @@
     var kids = [];
     var list = m.changes.slice(0, 8);
     if (!list.length) {
-      kids.push(h('div', { class: 'empty-sm', text: '自插件启动以来暂无设备上线 / 离线记录。后台每 10 秒比对一次在线状态。' }));
+      var src = (m.realtime && m.realtime.events) ? '宿主事件直达（device_online / device_offline / device_new）' : '后台每 10 秒轮询比对在线状态';
+      kids.push(h('div', { class: 'empty-sm', text: '自插件启动以来暂无设备上线 / 离线记录。记录来源：' + src + '。' }));
     } else {
       list.forEach(function (c) {
         var label = c.type === 'online' ? '上线' : (c.type === 'offline' ? '离线' : '新设备');
@@ -2033,10 +2102,13 @@
   function renderFootPage() {
     var el = $('#pageFoot'); clear(el);
     var m = state.model;
-    el.appendChild(h('span', { text: '数据：host_api /v1/network · /v1/devices（只读）' }));
+    var dataText = '数据：host_api /v1/network · /v1/devices';
+    if (m && m.wanTraffic) dataText += ' · /v1/traffic/summary';
+    if (m && m.deviceTraffic && m.deviceTraffic.today) dataText += ' · /v1/traffic/devices';
+    el.appendChild(h('span', { text: dataText + '（只读）' }));
     if (m && m.generatedAt) el.appendChild(h('span', { text: '快照时间 ' + fmtClock(m.generatedAt) + ':' + pad2(new Date(m.generatedAt * 1000).getSeconds()) }));
     el.appendChild(h('span', { text: '插件不会修改路由器配置' }));
-    el.appendChild(h('span', { text: '端口 / 频段 / Mesh 字段需要 ZTEPlus v2.4.4+ 与 zteplus-box ≥ 2.5.0' }));
+    el.appendChild(h('span', { text: '端口 / 频段 / Mesh 字段需要 ZTEPlus v2.4.4+ 与 zteplus-box ≥ 2.6.0' }));
   }
 
   /* ============================================================
@@ -2088,6 +2160,12 @@
       }
       if (state.gesture > 0) state.pendingRender = true;   // 手势优先：松手后再重建，避免 pointercancel 打断
       else renderAll();
+      updateTicker();   // 立即反映「更新于 0 秒前」，不等下一次 1s 心跳
+      // 首次拿到快照后决定实时链路：后端报告支持 SSE → 尝试 EventSource；否则保持 5s 轮询
+      if (state.sse === 'off' && state.model && state.model.realtime) {
+        if (state.model.realtime.sse) startSse(false);
+        else setSseState('fallback');
+      }
     }).catch(function (err) {
       state.lastError = (err && err.message) ? err.message : String(err);
       renderBanner();
@@ -2102,14 +2180,93 @@
   function updateTicker() {
     var upd = $('#heroUpd'), live = $('#heroLive'), liveText = $('#heroLiveText');
     if (state.lastError) {
-      if (live) live.style.color = 'var(--red)';
+      if (live) { live.style.color = 'var(--red)'; live.removeAttribute('data-mode'); }
       if (liveText) liveText.textContent = '连接中断';
       if (upd) upd.textContent = '';
       return;
     }
-    if (live) live.style.color = '';
-    if (liveText) liveText.textContent = '每 5 秒刷新';
+    if (live) {
+      live.style.color = '';
+      if (state.sse === 'on') live.setAttribute('data-mode', 'on');
+      else if (state.sse === 'fallback') live.setAttribute('data-mode', 'fallback');
+      else if (state.sse === 'connecting') live.setAttribute('data-mode', 'connecting');
+      else live.removeAttribute('data-mode');
+    }
+    if (liveText) {
+      if (state.sse === 'on') liveText.textContent = '实时推送';
+      else if (state.sse === 'fallback') liveText.textContent = '每 5 秒刷新 · 实时不可用';
+      else if (state.sse === 'connecting') liveText.textContent = '正在连接实时推送…';
+      else liveText.textContent = '每 5 秒刷新';
+    }
     if (upd) upd.textContent = state.loadedAt ? ('更新于 ' + Math.max(0, Math.round((Date.now() - state.loadedAt) / 1000)) + ' 秒前') : '';
+  }
+
+  /* ============================================================
+   * 实时链路：管理端 SSE（serve_admin.sse / zte.http.sse_publish）
+   * - 只在后端报告 realtime.sse 时尝试；底座不支持 / 浏览器不支持 / 连接被拒
+   *   （如超过 4 个订阅者 → 503）→ 自动回退 5 秒轮询，30s 后再试一次。
+   * - change：设备上下线事件直达 → 立即刷新并轻提示；refresh：WAN/USB 变化 → 刷新；
+   *   tick：5s 心跳 → 读插件缓存（不打宿主）。
+   * ============================================================ */
+  var sseRetryTimer = 0;
+  function sseUrl() {
+    var sdk = window.ZTEPlusSDK;
+    if (sdk && typeof sdk.apiBase === 'function') {
+      var base = sdk.apiBase();
+      if (base) return base.replace(/\/+$/, '') + '/api/events';
+      return '/api/events';
+    }
+    return 'api/events';
+  }
+  function setSseState(s) {
+    state.sse = s;
+    updateTicker();
+  }
+  function closeSse() {
+    if (state.sseSrc) { try { state.sseSrc.close(); } catch (e) {} state.sseSrc = null; }
+    clearTimeout(sseRetryTimer);
+  }
+  function scheduleSseRetry(ms) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = setTimeout(function () { startSse(true); }, ms);
+  }
+  function startSse(force) {
+    if (state.sse === 'on' || state.sse === 'connecting') return;
+    if (!force && !(state.model && state.model.realtime && state.model.realtime.sse)) return;
+    if (typeof window.EventSource !== 'function') { setSseState('fallback'); return; }
+    closeSse();
+    var url;
+    try { url = sseUrl(); } catch (e) { setSseState('fallback'); return; }
+    setSseState('connecting');
+    var es;
+    try { es = new EventSource(url); } catch (e) { setSseState('fallback'); return; }
+    state.sseSrc = es;
+    es.onopen = function () { if (state.sseSrc === es) setSseState('on'); };
+    es.onerror = function () {
+      if (state.sseSrc !== es) return;
+      try { es.close(); } catch (e) {}
+      state.sseSrc = null;
+      setSseState('fallback');
+      scheduleSseRetry(30000);
+    };
+    es.addEventListener('change', function (ev) {
+      if (state.sseSrc !== es) return;
+      var d = null;
+      try { d = JSON.parse(ev.data); } catch (e) { d = null; }
+      if (d && d.name) {
+        var act = d.change === 'online' ? '上线' : (d.change === 'offline' ? '离线' : '新接入');
+        showToast(d.name + ' ' + act, d.change === 'offline' ? 'warn' : 'ok');
+      }
+      load(true);
+    });
+    es.addEventListener('refresh', function () {
+      if (state.sseSrc !== es) return;
+      load(false);
+    });
+    es.addEventListener('tick', function () {
+      if (state.sseSrc !== es) return;
+      load(false);
+    });
   }
 
   /* ============================================================
@@ -2253,7 +2410,8 @@
     updateTicker();
     load(false);
     setInterval(function () { updateTicker(); }, 1000);
-    setInterval(function () { if (!document.hidden) load(false); }, 5000);
+    // 5s 轮询兜底：SSE 已连上时由 tick / change / refresh 事件驱动，不再轮询
+    setInterval(function () { if (!document.hidden && state.sse !== 'on') load(false); }, 5000);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

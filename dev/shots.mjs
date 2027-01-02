@@ -24,7 +24,7 @@ async function newPage(w, h, scheme = 'dark', dpr = 1.5, mobile = false) {
 }
 
 async function open(page) {
-  await page.goto(BASE, { waitUntil: 'networkidle0' })
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await page.evaluate(() => (document.fonts ? document.fonts.ready : null))
   await new Promise((r) => setTimeout(r, 900))
 }

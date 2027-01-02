@@ -108,6 +108,35 @@
   "lan_cidr": "192.168.5.1/24",
   "dns_port": 1054
  },
+ "device_traffic": {
+  "week": {
+   "a8:9c:ed:10:02:11": {
+    "tx": 620000000,
+    "total": 3020000000,
+    "rx": 2400000000
+   },
+   "cc:08:e0:e0:0f:ee": {
+    "tx": 180000000,
+    "total": 3280000000,
+    "rx": 3100000000
+   }
+  },
+  "week_since": "2026-12-26",
+  "week_until": "2027-01-01",
+  "today": {
+   "a8:9c:ed:10:02:11": {
+    "tx": 80000000,
+    "total": 410000000,
+    "rx": 330000000
+   },
+   "cc:08:e0:e0:0f:ee": {
+    "tx": 21000000,
+    "total": 541000000,
+    "rx": 520000000
+   }
+  },
+  "today_date": "2027-01-01"
+ },
  "changes": [
   {
    "mac": "50:ec:50:40:15:5e",
@@ -748,8 +777,24 @@
    "tx_bps": 0
   }
  ],
- "refresh_count": 3,
+ "refresh_count": 4,
  "server_time": 1767232960,
  "generated_at": 1767232960,
+ "realtime": {
+  "events": true,
+  "sse": true
+ },
+ "traffic": {
+  "wan": {
+   "updated_at": "2027-01-01T10:05:02+08:00",
+   "daily_tx_bytes": 120000000,
+   "upload_download_ratio": 0.083,
+   "conntrack_entries": 486,
+   "rx_bps": 24000000,
+   "daily_rx_bytes": 1450000000,
+   "tx_bps": 3400000,
+   "iface": "ppp0"
+  }
+ },
  "warnings": {}
 }

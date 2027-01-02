@@ -18,7 +18,7 @@ async function newPage(w = 1200, h = 1000, opts = {}) {
   await page.evaluateOnNewDocument(() => { try { localStorage.removeItem('rpkg:net-topology:view') } catch (e) {} })
   page.on('pageerror', (e) => errors.push(e.message))
   page.on('console', (m) => { if (m.type() === 'error' && !/favicon/.test(m.text())) errors.push(m.text()) })
-  await page.goto(BASE, { waitUntil: 'networkidle0' })
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await sleep(800)
   return page
 }
@@ -180,7 +180,7 @@ function txy(str) {
 
   await check('网速单位：默认 Mbps、可切 MB/s 与自动，选择写入 localStorage', async () => {
     await page.evaluate(() => { try { localStorage.removeItem('rpkg:net-topology:speed-unit') } catch (e) {} })
-    await page.reload({ waitUntil: 'networkidle0' })
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await sleep(700)
     const sel = await page.$('#unitSel')
     if (!sel) throw new Error('缺 #unitSel')
@@ -193,7 +193,7 @@ function txy(str) {
     const stored = await page.evaluate(() => localStorage.getItem('rpkg:net-topology:speed-unit'))
     if (stored !== 'mbs') throw new Error('未写入偏好: ' + stored)
     await page.evaluate(() => { try { localStorage.removeItem('rpkg:net-topology:speed-unit') } catch (e) {} })
-    await page.reload({ waitUntil: 'networkidle0' })
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await sleep(700)
     return { opts, mbsText: mbsText.replace(/\s+/g, ' ').trim(), stored }
   })
@@ -392,6 +392,136 @@ function txy(str) {
   await page.close()
 }
 
+/* ============================ 实时链路 + 出口/终端流量（运行时 v1.1.0 新能力） ============================ */
+{
+  const page = await browser.newPage()
+  await page.setViewport({ width: 1200, height: 1000 })
+  await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'light' }])
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' })
+  await sleep(1600)
+  const { list, check } = checker()
+
+  await check('SSE 实时：徽标显示「实时推送」，互联网节点与 KPI 带出口速率', async () => {
+    const r = await page.evaluate(() => ({
+      liveText: document.getElementById('heroLiveText').textContent,
+      mode: document.getElementById('heroLive').getAttribute('data-mode'),
+      wrate: document.querySelector('.node.wan .wrate') ? document.querySelector('.node.wan .wrate').textContent : '',
+      kpiNote: [...document.querySelectorAll('.kpi .d')].pop().textContent,
+      overflow: (() => { const d = [...document.querySelectorAll('.kpi .d')].pop(); return d.scrollWidth > d.clientWidth + 1 })(),
+    }))
+    if (r.liveText !== '实时推送' || r.mode !== 'on') throw new Error('未进入 SSE 实时模式: ' + JSON.stringify(r))
+    if (!/↓ 24\.00 Mbps/.test(r.wrate) || !/↑ 3\.40 Mbps/.test(r.wrate)) throw new Error('互联网节点缺出口实时速率: ' + r.wrate)
+    if (!/出口另计/.test(r.kpiNote) || r.overflow) throw new Error('KPI 注释异常: ' + JSON.stringify(r))
+    return r
+  })
+
+  await check('出口抽屉：实时速率块 + 今日流量（下载/上传/上下行比/连接跟踪）', async () => {
+    await page.evaluate(() => document.querySelector('.node.wan').click())
+    await sleep(750)
+    const r = await page.evaluate(() => ({
+      spd: [...document.querySelectorAll('#drawer .spd .sp')].map((x) => x.textContent.replace(/\s+/g, '').trim()),
+      facts: [...document.querySelectorAll('#drawer .fact')].map((f) => f.querySelector('.k').textContent + '=' + f.querySelector('.v').textContent),
+    }))
+    if (!r.spd.some((x) => /实时下载24\.00Mbps/.test(x)) || !r.spd.some((x) => /实时上传3\.40Mbps/.test(x))) throw new Error('出口速率块异常: ' + JSON.stringify(r.spd))
+    for (const key of ['今日下载=1.35 GiB', '今日上传=114.44 MiB', '上下行比=8%', '连接跟踪=486 条']) {
+      if (!r.facts.includes(key)) throw new Error('缺出口流量字段 ' + key + ': ' + JSON.stringify(r.facts))
+    }
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    return { spd: r.spd }
+  })
+
+  await check('终端抽屉：今日 / 近 7 天流量区块（只对有账本条目的终端出现）', async () => {
+    await page.evaluate(() => document.querySelector('.leaf[data-mac="a8:9c:ed:10:02:11"]').click())
+    await sleep(750)
+    const has = await page.evaluate(() => ({
+      secs: [...document.querySelectorAll('#drawer .dsec h4')].map((x) => x.textContent.trim()),
+      facts: [...document.querySelectorAll('#drawer .fact')].map((f) => f.querySelector('.k').textContent + '=' + f.querySelector('.v').textContent),
+      note: [...document.querySelectorAll('#drawer .dnote')].map((x) => x.textContent).join(' | '),
+    }))
+    if (!has.secs.some((x) => /流量 · 今日 \/ 7 天/.test(x))) throw new Error('缺流量区块: ' + JSON.stringify(has.secs))
+    for (const key of ['今日下载=314.71 MiB', '今日上传=76.29 MiB', '近 7 天合计=2.81 GiB']) {
+      if (!has.facts.includes(key)) throw new Error('缺终端流量字段 ' + key + ': ' + JSON.stringify(has.facts))
+    }
+    if (!/统计区间 2026-12-26 至 2027-01-01/.test(has.note)) throw new Error('缺统计区间说明: ' + has.note)
+    await page.keyboard.press('Escape')
+    await sleep(650)
+    return { secs: has.secs }
+  })
+
+  await check('SSE change 事件：收到即提示 + 立即刷新（不等 5 秒轮询）', async () => {
+    // 记录前一次刷新计数，推一条 change 事件后观察是否触发 /api/topology 刷新与 toast
+    await page.evaluate(() => {
+      window.__fetches = []
+      const of = window.fetch
+      window.fetch = function (...a) { window.__fetches.push([String(a[0]), Date.now()]); return of.apply(this, a) }
+    })
+    const before = await page.evaluate(() => ({
+      upd: document.getElementById('heroUpd').textContent,
+      toastHidden: document.getElementById('toast').hidden,
+      live: document.getElementById('heroLiveText').textContent,
+    }))
+    await sleep(1200)
+    const t0 = Date.now()
+    await page.evaluate(async () => {
+      await fetch('/__test/sse', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Test-Event': 'change' }, body: JSON.stringify({ type: 'change', change: 'offline', mac: 'cc:08:e0:e0:0f:ee', name: 'iPhone 17 Pro', t: Math.floor(Date.now() / 1000) }) })
+    })
+    await sleep(700)
+    const after = await page.evaluate(() => ({
+      toast: document.getElementById('toast').textContent,
+      toastHidden: document.getElementById('toast').hidden,
+      upd: document.getElementById('heroUpd').textContent,
+      liveText: document.getElementById('heroLiveText').textContent,
+      fetches: window.__fetches,
+      sel: document.querySelectorAll('.leaf.sel').length,
+      err: document.getElementById('banner').textContent.slice(0, 120),
+    }))
+    if (after.toastHidden || !/iPhone 17 Pro 离线/.test(after.toast)) throw new Error('change 事件未触发提示: ' + JSON.stringify(after))
+    if (!/^更新于 [0-2] 秒前$/.test(after.upd)) throw new Error('change 事件未触发立即刷新: ' + JSON.stringify({ before, after, t0, now: Date.now() }))
+    return { before, after, latencyMs: (after.fetches[1] || [0, 0])[1] - t0 }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
+/* ============================ SSE 不可用（503 客户端上限等）→ 自动回退 5s 轮询 ============================ */
+{
+  const page = await browser.newPage()
+  await page.setViewport({ width: 1200, height: 1000 })
+  await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'light' }])
+  await page.setRequestInterception(true)
+  page.on('request', (req) => {
+    if (req.url().includes('/api/events')) {
+      return req.respond({ status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'sse_client_limit' }) })
+    }
+    req.continue()
+  })
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' })
+  await sleep(1800)
+  const { list, check } = checker()
+
+  await check('SSE 被拒（503 客户端上限）→ 自动回退 5 秒轮询并继续刷新', async () => {
+    const r = await page.evaluate(() => ({
+      liveText: document.getElementById('heroLiveText').textContent,
+      mode: document.getElementById('heroLive').getAttribute('data-mode'),
+      leaves: document.querySelectorAll('.leaf').length,
+    }))
+    if (r.mode !== 'fallback' || !/每 5 秒刷新/.test(r.liveText)) throw new Error('未回退到轮询: ' + JSON.stringify(r))
+    if (r.leaves !== 20) throw new Error('回退后页面未正常渲染: ' + JSON.stringify(r))
+    const upd1 = await page.evaluate(() => document.getElementById('heroUpd').textContent)
+    await sleep(5600)
+    const upd2 = await page.evaluate(() => document.getElementById('heroUpd').textContent)
+    if (upd2 === upd1) throw new Error('回退后 5s 轮询未继续刷新: ' + upd1 + ' / ' + upd2)
+    return { ...r, upd1, upd2 }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
 /* ============================ 真机形态：LAN 口复用为 WAN（WAN·LAN 盲插重映射） ============================ */
 {
   const page = await browser.newPage()
@@ -418,7 +548,7 @@ function txy(str) {
     } else req.continue()
   })
   page.on('pageerror', (e) => errors.push(e.message))
-  await page.goto(BASE, { waitUntil: 'networkidle0' })
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await sleep(800)
   const { list, check } = checker()
 
