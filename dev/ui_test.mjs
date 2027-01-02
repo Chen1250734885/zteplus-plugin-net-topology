@@ -562,8 +562,10 @@ function txy(str) {
     if (!/^E-4-LAN4 复用为 WAN · 1 Gbps · 已接入$/.test(r.wanSub)) throw new Error('互联网节点未按 role=wan 取 eth4: ' + r.wanSub)
     if (!/E-4-LAN4（LAN 口复用）/.test(r.hero)) throw new Error('顶栏 WAN 接口未标 LAN 口复用: ' + r.hero)
     if (!r.ports.some(x => /^E-4-LAN4 · WAN \| LAN 口复用为 WAN$/.test(x))) throw new Error('端口卡 WAN 标签异常: ' + JSON.stringify(r.ports))
-    if (!r.ports.some(x => /^W-2\.5-WAN · LAN \| 原 WAN 口$/.test(x))) throw new Error('原 WAN 丝印口标签异常: ' + JSON.stringify(r.ports))
-    if (r.nodes.some(x => /LAN2/.test(x))) throw new Error('W-2.5-WAN 的 2 被当成 LAN2: ' + JSON.stringify(r.nodes))
+    if (!r.ports.some(x => /^W-2\.5-WAN · LAN \| 原 WAN 口( · .+)?$/.test(x))) throw new Error('原 WAN 丝印口标签异常: ' + JSON.stringify(r.ports))
+    // 有线分组标题按真实 LAN 端口丝印算（eth2=E-2-LAN2、eth3=E-3-LAN3 → LAN2、3），
+    // 且 W-2.5-WAN 的「2」绝不参与（它已被盲插改作 LAN，不是 LAN 编号）
+    if (!r.nodes.some(x => x === '有线 LAN2、3')) throw new Error('有线分组标题未按真实 LAN 端口丝印计算: ' + JSON.stringify(r.nodes))
     await page.evaluate(() => document.querySelector('.node.wan').click())
     await sleep(700)
     const facts = await page.evaluate(() => [...document.querySelectorAll('#drawer .fact')].map(f => f.querySelector('.k').textContent + '=' + f.querySelector('.v').textContent))
@@ -593,6 +595,77 @@ function txy(str) {
     await page.keyboard.press('Escape')
     await sleep(650)
     return { wanSub: r.wanSub, hero: r.hero, cands: c }
+  })
+
+  results.push(...list)
+  await page.close()
+}
+
+/* ============================ 真机形态：同口多台 + 副路由下挂设备 interface=eth1（端口归属） ============================ */
+{
+  const page = await browser.newPage()
+  await page.setViewport({ width: 1200, height: 1000 })
+  await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'light' }])
+  await page.setRequestInterception(true)
+  let payload = null
+  page.on('request', async (req) => {
+    if (req.url().includes('/api/topology')) {
+      if (!payload) {
+        payload = await (await fetch(req.url())).json()
+        payload.network.wan_iface = ''
+        // 真机 SR7410 布局：eth0 原 WAN 丝印口被盲插改作 LAN（挂 Z4），eth4 是实际 WAN（接光猫，无设备）
+        const silk = { eth0: 'W-2.5-WAN', eth1: 'E-2.5-LAN1', eth2: 'E-1-LAN2', eth3: 'E-1-LAN3', eth4: 'E-1-LAN4', eth5: 'E-1-LAN5' }
+        for (const p of payload.network.ports) {
+          p.port_summary = silk[p.name] || p.port_summary
+          p.role = p.name === 'eth4' ? 'wan' : 'lan'
+          p.link_up = true
+        }
+        payload.devices = payload.devices.filter(d => d.interface !== 'eth0' && d.interface !== 'eth4')
+        // 同口两台 NAS（真机 port_label 都是 LAN2、interface 都是 eth2）
+        const fb = payload.devices.find(d => d.interface === 'eth2')
+        payload.devices.push({ ...fb, mac: 'ec:d6:8a:d2:f7:2c', alias: '飞牛FnOS N5095', ip: '192.168.5.26', hostname: 'trim' })
+        // 斐讯 N1：eth3 / LAN3
+        payload.devices.push({ mac: 'f2:5d:0b:c4:03:47', alias: '斐讯N1', ip: '192.168.5.200',
+          connection_type: 'wired', interface: 'eth3', port_label: 'LAN3', online: true, link_mbps: 1000, rate_source: 'port' })
+        // 副路由下的 Wi-Fi 插座与检测仪：宿主也把 interface 写成 eth1 + mesh_parent
+        payload.devices.push({ mac: '68:ab:bc:ea:a7:bc', alias: '主卧智能马桶插座', ip: '192.168.5.21', interface: 'eth1',
+          connection_type: 'wifi', wifi_band: '2.4G', mesh_parent: '晴天AX3000', mesh_parent_mac: '3c:cd:5d:aa:00:01',
+          online: true, signal_dbm: -62, link_mbps: 72 })
+        payload.devices.push({ mac: 'cc:b5:d1:31:ce:cb', alias: '青萍空气检测仪Lite', ip: '192.168.5.27', interface: 'eth1',
+          connection_type: 'wifi', wifi_band: '2.4G', mesh_parent: '晴天AX3000', mesh_parent_mac: '3c:cd:5d:aa:00:01',
+          online: true, signal_dbm: -33, link_mbps: 6000 })
+        // Z4-10NT-2.5G 挂在 eth0（原 WAN 丝印口作 LAN，2.5G）
+        payload.devices.push({ mac: '84:47:09:18:1c:9b', alias: 'Z4-10NT-2.5G', ip: '192.168.5.124',
+          connection_type: 'wired', interface: 'eth0', port_label: 'W-2.5-WAN', link_mbps: 2500,
+          rx_bps: 45009, tx_bps: 89532, rate_source: 'port', online: true })
+      }
+      req.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) })
+    } else req.continue()
+  })
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' })
+  await sleep(800)
+  const { list, check } = checker()
+
+  await check('端口归属：同口多台显示「A 等 N 台」，副路由下 Wi-Fi 不串到 E-2.5-LAN1，原 WAN 口带设备名', async () => {
+    const r = await page.evaluate(() => ({
+      ports: [...document.querySelectorAll('.cards .info.card')[0].querySelectorAll('.irow')].map(e => e.querySelector('.nm b').textContent + ' | ' + e.querySelector('.nm small').textContent),
+      meshLeaves: [...document.querySelectorAll('.frow[data-row="mesh:node-1"] .leaf b')].map(x => x.textContent),
+      wiredLeaves: [...document.querySelectorAll('.frow[data-row="wired"] .leaf b')].map(x => x.textContent),
+      wiredTitle: [...document.querySelectorAll('.frow[data-row="wired"]')].map(x => x.querySelector('.nt b').textContent)[0] || '',
+    }))
+    // E-1-LAN2 上两台 NAS：副行应为「飞牛FnOS 等 2 台」
+    if (!r.ports.some(x => /^E-1-LAN2 · LAN \| 飞牛FnOS 等 2 台$/.test(x))) throw new Error('同口两台设备未合并显示: ' + JSON.stringify(r.ports))
+    // E-2.5-LAN1 只应显示副路由，不能出现副路由下挂的 Wi-Fi 插座
+    if (!r.ports.some(x => /^E-2\.5-LAN1 · LAN \| 晴天AX3000（副路由）$/.test(x))) throw new Error('副路由下挂 Wi-Fi 串到了 E-2.5-LAN1: ' + JSON.stringify(r.ports))
+    // 原 WAN 口（eth0）被改作 LAN 后，Z4 应挂在该口上
+    if (!r.ports.some(x => /^W-2\.5-WAN · LAN \| 原 WAN 口 · Z4-10NT-2\.5G$/.test(x))) throw new Error('原 WAN 口未显示 Z4: ' + JSON.stringify(r.ports))
+    // 副路由下的 Wi-Fi 终端应归属 Mesh 行，而非有线行
+    if (!r.meshLeaves.includes('主卧智能马桶插座') || !r.meshLeaves.includes('青萍空气检测仪Lite')) throw new Error('副路由下 Wi-Fi 未归属 Mesh: ' + JSON.stringify(r.meshLeaves))
+    if (r.wiredLeaves.includes('主卧智能马桶插座')) throw new Error('副路由下 Wi-Fi 串进了有线组: ' + JSON.stringify(r.wiredLeaves))
+    // 有线分组标题按真实 LAN 丝印算（LAN2、LAN3；eth0 的 W-2.5-WAN 不算 LAN 编号）
+    if (!/^有线 LAN2、3$/.test(r.wiredTitle)) throw new Error('有线分组标题异常: ' + r.wiredTitle)
+    return { ports: r.ports, wiredTitle: r.wiredTitle, wiredLeaves: r.wiredLeaves }
   })
 
   results.push(...list)

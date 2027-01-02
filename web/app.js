@@ -215,11 +215,86 @@
     if (!d) return '未知设备';
     return d.alias || d.stock_alias || d.hostname || d.vendor || d.mac || '未知设备';
   }
+  // 设备的物理接入端口（丝印名 / LAN 标签）：宿主 /v1/devices 的 port_label 分两种——
+  //   非 eth0 的 LAN 口：由 iface 推导的 "LANn"（如 LAN2）
+  //   eth0（原厂 WAN 口，盲插改作 LAN 时）：DevInfo.DeviceSummary 的丝印（如 W-2.5-WAN）
+  // 而 /v1/network ports[].port_summary 永远是丝印（E-1-LAN2 / W-2.5-WAN），两边字符串并不能直接相等。
+  // 归属统一按 ethN 接口名（device.interface === port.name）；丝印/标签只用于展示。
   function lanLabel(d) {
     if (!d) return '';
     if (d.port_label) return String(d.port_label);
-    if (/^eth[1-8]$/.test(d.interface || '')) return 'LAN' + String(d.interface).slice(3);
+    // 只有有线设备才按 ethN 推导 LANn；真机上挂在副路由下的 Wi-Fi 设备 interface 也会写成 eth1
+    if (connType(d) === 'wired' && /^eth[1-8]$/.test(d.interface || '')) return 'LAN' + String(d.interface).slice(3);
     return '';
+  }
+  // 从丝印里取 LAN 序号：E-2.5-LAN1 / E-1-LAN2 / LAN2 → 1 / 2；W-2.5-WAN → 0（不是 LAN 标称口）
+  function silkLanIndex(s) {
+    var str = String(s || '').trim();
+    var m = /LAN\s*(\d+)\s*$/i.exec(str);
+    if (m) return parseInt(m[1], 10);
+    return 0;
+  }
+  // 是否「挂在副路由下面的设备」：这类设备宿主也会把 interface 报成主路由回程口（如 eth1），
+  // 不能把它们算到主路由物理端口上（真机上 Mesh 子路由下的 Wi-Fi 插座就报 interface=eth1 + mesh_parent）。
+  function isBehindSubRouter(d) {
+    return !!(d && !d.is_mesh_node && (d.mesh_parent || d.mesh_parent_mac || d.behind_mesh));
+  }
+  // 主路由某块物理 LAN 口上的设备列表（可能多台，例如网桥下的两台 NAS）：
+  //   - 端口 role=wan 时返回空（WAN 口接的是光猫/上级路由，不是局域网终端）；
+  //   - 只认有线设备（connection_type=wired），且不认挂在副路由下面的终端；
+  //   - 副路由本身（回程线插在主路由 LAN 口）算该口的设备，排在最前；
+  //   - 归属按 interface === port.name（eth0 上挂着 Z4-10NT-2.5G，哪怕丝印是 W-2.5-WAN 被改作 LAN）；
+  //   - 没有 interface 的老固件才用 port_label 与丝印的 LAN 序号互证。
+  function portDevices(port, m) {
+    var out = [];
+    if (!port || !m) return out;
+    if (String(port.role || '').toLowerCase() === 'wan') return out;
+    var devs = (m.devices || []).slice();
+    devs.sort(function (a, b) { return (a.is_mesh_node ? 0 : 1) - (b.is_mesh_node ? 0 : 1); });   // 副路由优先
+    for (var i = 0; i < devs.length; i++) {
+      var d = devs[i];
+      if (connType(d) !== 'wired') continue;
+      if (isBehindSubRouter(d)) continue;   // 副路由下挂的终端不在主路由端口
+      if (port.name && String(d.interface || '') === String(port.name)) { out.push(d); continue; }
+      // 没有 interface（老固件/仅 laninfo 行）时，用 port_label 与丝印的 LAN 序号互证
+      if (!d.interface) {
+        var n1 = silkLanIndex(d.port_label), n2 = silkLanIndex(port.port_summary);
+        if (n1 && n2 && n1 === n2) out.push(d);
+      }
+    }
+    return out;
+  }
+  function deviceForPort(port, m) {
+    var list = portDevices(port, m);
+    return list.length ? list[0] : null;
+  }
+  // 设备所在的主路由物理端口（interface 匹配；找不到返回 null）
+  function portOfDevice(d, m) {
+    if (!d || !m || !m.ports || !m.ports.length) return null;
+    for (var i = 0; i < m.ports.length; i++) {
+      var p = m.ports[i];
+      if (String(p.role || '').toLowerCase() === 'wan') continue;
+      if (String(p.name || '') === String(d.interface || '')) return p;
+    }
+    return null;
+  }
+  // 设备接入端口展示名：LAN 口用 "LANn"；原厂 WAN 丝印口被改作 LAN 时显示 "原 WAN 口"
+  function portTextFor(d, m) {
+    var p = portOfDevice(d, m);
+    if (p) {
+      var sum = String(p.port_summary || '');
+      if (silkLanIndex(sum)) return 'LAN' + silkLanIndex(sum);
+      if (/WAN/i.test(sum)) return '原 WAN 口';
+      return sum || String(p.name || '');
+    }
+    return lanLabel(d) || '有线';
+  }
+  // 端口副标题：该口上的设备名（多台时 "A 等 N 台"）
+  function portDevSub(devs) {
+    if (!devs || !devs.length) return '';
+    var first = devName(devs[0]);
+    if (devs.length === 1) return first;
+    return first + ' 等 ' + devs.length + ' 台';
   }
   function devRx(d) { return d.rate_source ? (Number(d.rx_bps) || 0) : (d.rx_bps_est != null ? (Number(d.rx_bps_est) || 0) : (Number(d.rx_bps) || 0)); }
   function devTx(d) { return d.rate_source ? (Number(d.tx_bps) || 0) : (d.tx_bps_est != null ? (Number(d.tx_bps_est) || 0) : (Number(d.tx_bps) || 0)); }
@@ -326,15 +401,22 @@
     if (wiredLeaves.length) {
       var nums = [];
       wiredLeaves.forEach(function (d) {
-        // 仅认「LANn」标签；W-2.5-WAN 等丝印标签不参与 LAN 编号（避免把 2.5 里的 2 当成 LAN2）
-        var m = /^LAN(\d+)$/i.exec(lanLabel(d) || '');
-        if (m) { var v = parseInt(m[1], 10); if (nums.indexOf(v) < 0) nums.push(v); }
+        // 端口编号以 /v1/network ports[] 丝印为准（eth2 的 port_label 是 LAN2，但丝印是 E-1-LAN2 → LAN2；
+        // eth0 被盲插改作 LAN 时丝印是 W-2.5-WAN，不是 LAN 编号，不参与）。没有端口表时才退回 port_label。
+        var p = portOfDevice(d, { ports: ports, devices: all });
+        var v = p ? silkLanIndex(p.port_summary) : silkLanIndex(lanLabel(d) || '');
+        if (v && nums.indexOf(v) < 0) nums.push(v);
       });
       nums.sort(function (a, b) { return a - b; });
       var range = '';
       if (nums.length === 1) range = 'LAN' + nums[0];
       else if (nums.length === 2) range = 'LAN' + nums[0] + '、' + nums[1];
-      else if (nums.length > 2) range = 'LAN' + nums[0] + '–' + nums[nums.length - 1];
+      else if (nums.length > 2) {
+        // 连续编号才写区间（LAN2–4），不连续则逐个列出（避免把中间没用的口也算进去）
+        var contiguous = true;
+        for (var k = 1; k < nums.length; k++) if (nums[k] !== nums[k - 1] + 1) { contiguous = false; break; }
+        range = contiguous ? ('LAN' + nums[0] + '–' + nums[nums.length - 1]) : ('LAN' + nums.join('、'));
+      }
       var speeds = wiredLeaves.map(function (d) { return Number(d.link_mbps) || 0; }).filter(function (v) { return v > 0; });
       var maxSpeed = speeds.length ? Math.max.apply(null, speeds) : 0;
       rows.push({
@@ -418,18 +500,11 @@
         if (/LAN/i.test(s)) return 'lan';
         return '';
       }
-      // 物理端口归属设备：优先丝印名精确匹配，其次按接口名（ethN）归到同一台有线设备
+      // 物理端口归属设备：统一走 portDevices（role=wan 不归属；只认有线且不含副路由下挂终端）
+      var portCtx = { devices: all, ports: ports };
       function deviceOnPort(port) {
-        if (!port) return null;
-        var lbl = String(port.port_summary || '');
-        var i;
-        for (i = 0; i < all.length; i++) {
-          if (all[i].port_label && lbl && String(all[i].port_label) === lbl) return all[i];
-        }
-        for (i = 0; i < all.length; i++) {
-          if (all[i].interface && String(all[i].interface) === String(port.name)) return all[i];
-        }
-        return null;
+        var list = portDevices(port, portCtx);
+        return list.length ? list[0] : null;
       }
       var port = null, source = 'unknown';
       var wanOnLanPort = false;    // role=wan 落在丝印为 LAN 的端口上（LAN 口复用为 WAN / WAN·LAN 盲插重映射）
@@ -943,10 +1018,10 @@
     if (d.mesh_parent || d.mesh_parent_mac) {
       var p = m ? m.meshByRef(d.mesh_parent, d.mesh_parent_mac) : null;
       var pn = p ? (p.alias || p.name) : (d.mesh_parent || '副路由');
-      if (c === 'wired') return '有线 ' + (lanLabel(d) || 'LAN') + ' · 经 ' + pn;
+      if (c === 'wired') return '有线 ' + (portTextFor(d, m) || 'LAN') + ' · 经 ' + pn;
       return 'Wi-Fi ' + (bandShort(normBand(d.wifi_band)) || '') + ' · 经 ' + pn;
     }
-    if (c === 'wired') return '有线 ' + (lanLabel(d) || 'LAN') + ' · 主路由';
+    if (c === 'wired') return '有线 ' + (portTextFor(d, m) || 'LAN') + ' · 主路由';
     if (c === 'wifi') return 'Wi-Fi ' + (bandShort(normBand(d.wifi_band)) || '') + ' · 主路由';
     return '接入方式未知';
   }
@@ -957,7 +1032,7 @@
     var rx = devRx(d), tx = devTx(d);
     if (rx + tx > 0) return '↓ ' + fmtBps(rx) + ' ↑ ' + fmtBps(tx);
     if (connType(d) === 'wifi') return fmtSignal(d.signal_dbm) || 'Wi-Fi';
-    if (connType(d) === 'wired') return (lanLabel(d) || '有线') + ' · 空闲';
+    if (connType(d) === 'wired') return (portTextFor(d, state.model) || '有线') + ' · 空闲';
     return '空闲';
   }
 
@@ -978,7 +1053,7 @@
     } else if (connType(d) === 'wifi') {
       small.textContent = fmtSignal(d.signal_dbm) || 'Wi-Fi';
     } else if (connType(d) === 'wired') {
-      small.textContent = lanLabel(d) || '有线';
+      small.textContent = portTextFor(d, state.model) || '有线';
     } else {
       small.textContent = '空闲';
     }
@@ -1520,7 +1595,8 @@
       if (d.wifi_mode) connFacts.push(['Wi-Fi 模式', d.wifi_mode]);
     }
     if (c === 'wired') {
-      if (lanLabel(d)) connFacts.push(['接入端口', lanLabel(d)]);
+      var ptext = portTextFor(d, m);
+      if (ptext) connFacts.push(['接入端口', ptext]);
       if (d.link_mbps) connFacts.push(['协商速率', fmtLinkMbps(d.link_mbps)]);
     }
     if (d.interface) connFacts.push(['接口', d.interface]);
@@ -1622,8 +1698,8 @@
     var lanPorts = m.ports.filter(function (p) { return p.role === 'lan'; });
     if (lanPorts.length) {
       var portRows = lanPorts.map(function (p) {
-        var dev = deviceForPort(p, m);
-        return [p.port_summary || p.name, (p.link_up ? '已连接' : '未连接') + ' · ' + fmtLinkMbps(p.max_speed_mbps) + (dev ? ' · ' + devName(dev) : '')];
+        var devs = portDevices(p, m);
+        return [p.port_summary || p.name, (p.link_up ? '已连接' : '未连接') + ' · ' + fmtLinkMbps(p.max_speed_mbps) + (devs.length ? ' · ' + portDevSub(devs) : '')];
       });
       body.appendChild(dsec('LAN 端口', 'ethernet-port', facts(portRows)));
     }
@@ -1742,22 +1818,6 @@
 
     if (wan.hint) body.appendChild(h('div', { class: 'dnote', text: wan.hint }));
     body.appendChild(h('div', { class: 'dnote', text: '仅展示宿主 host_api 提供的只读信息，不修改路由器配置；宽带账号、拨号凭据与公网 IP 不在读取范围。' }));
-  }
-
-  function deviceForPort(port, m) {
-    if (!port || !m) return null;
-    var label = String(port.port_summary || '');
-    var mNum = /eth(\d+)/.exec(String(port.name || ''));
-    var want = mNum ? 'LAN' + mNum[1] : '';
-    for (var i = 0; i < m.devices.length; i++) {
-      var d = m.devices[i];
-      if (d.is_mesh_node) continue;
-      var ll = lanLabel(d);
-      if (!ll) continue;
-      if (label && label.indexOf(ll) >= 0) return d;
-      if (want && ll === want) return d;
-    }
-    return null;
   }
 
   /* ============================================================
@@ -1994,10 +2054,11 @@
       var wanPort = m.wan && m.wan.port;
       var silkWan = m.wan && m.wan.silkWanPort;
       m.ports.forEach(function (p) {
-        var dev = deviceForPort(p, m);
+        var devs = portDevices(p, m);
+        var dev = devs.length ? devs[0] : null;
         var tag = String(p.role || 'port').toUpperCase();
         var tip = '';
-        var subText = p.link_up ? (dev ? devName(dev) : '已连接') : '未连接';
+        var subText = p.link_up ? (devs.length ? portDevSub(devs) : '已连接') : '未连接';
         if (wanPort && p === wanPort) {
           if (m.wan.wanOnLanPort) {
             tip = '宿主 role=wan：按 LAN 网桥成员关系判定为物理上联口，丝印标称 LAN 口（LAN 口复用为 WAN / WAN·LAN 盲插重映射）';
@@ -2005,7 +2066,7 @@
           } else { tip = '宿主端口角色 role=wan'; }
         } else if (silkWan && p === silkWan) {
           tip = '出厂丝印为 WAN 口，现加入 LAN 网桥作 LAN 使用（宿主 role=lan）';
-          subText = '原 WAN 口';
+          subText = '原 WAN 口' + (devs.length ? ' · ' + portDevSub(devs) : '');
         }
         kids.push(h('button', {
           type: 'button', class: 'irow', title: tip || (dev ? ('查看 ' + devName(dev)) : (p.link_up ? '查看有线终端' : '该端口未连接设备')),
